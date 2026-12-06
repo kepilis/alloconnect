@@ -20,7 +20,6 @@
     <details class="pilot-profile"><summary>Профиль</summary><div class="pilot-pop"><label class="field">
         <span>Твоё имя</span>
         <input id="nick" maxlength="24" placeholder="Как тебя зовут" autocomplete="off">
-        <small id="nickSaveState" role="status" aria-live="polite">Имя сохраняется автоматически</small>
       </label>
 
       <label class="field"><span>Мой статус</span><select id="presenceMode"><option value="online">🟢 В сети</option><option value="away">🟡 Нет на месте</option><option value="invisible">⚪ Невидимка</option><option value="offline">⚫ Не в сети</option><option value="dnd">🔴 Не беспокоить</option></select></label></div></details>
@@ -30,7 +29,6 @@
   <div class="scroll">
     <!-- старт -->
     <div id="stepHome" class="step active">
-      <button type="button" id="btnInvite" class="btn primary big">Позвонить</button> <button type="button" id="inviteFileOpen" class="btn">Открыть приглашение</button>
       <!-- друг ждёт в звонке, из которого я вышел -->
       <div id="rejoinBar" class="card rejoin-bar hidden">
         <span id="rejoinText"></span>
@@ -60,7 +58,7 @@
       </div>
 
       
-      <div class="pilot-connect"><button id="btnAddFriendCode" class="btn wide">➕ Добавить друга</button><details class="pilot-code"><summary>Вставить код</summary><div class="pilot-code-body"><textarea id="entryCode" rows="3" maxlength="120000" placeholder="Вставь код дружбы, звонка или группы" aria-label="Код alloconnect"></textarea><p id="entryCodeHint" class="muted small" aria-live="polite"></p><button id="entryCodeGo" type="button" class="btn primary" disabled>Продолжить</button></div></details><details class="pilot-secondary"><summary>Ещё способы подключения</summary><button id="btnManualGroup" type="button" class="btn wide">👥 Групповой звонок</button><button id="btnHaveInvite" class="btn big wide">У меня есть приглашение</button></details></div>
+      <div class="pilot-connect"><button id="btnAddFriendCode" class="btn wide">➕ Добавить друга</button><details class="pilot-code"><summary>Вставить код</summary><div class="pilot-code-body"><textarea id="entryCode" rows="3" maxlength="120000" placeholder="Вставь код дружбы, звонка или группы" aria-label="Код alloconnect"></textarea><p id="entryCodeHint" class="muted small" aria-live="polite"></p><button id="entryCodeGo" type="button" class="btn primary" disabled>Продолжить</button></div></details><details class="pilot-secondary"><summary>Ещё способы подключения</summary><button id="btnManualGroup" type="button" class="btn wide">👥 Групповой звонок</button><button id="btnInvite" class="btn primary big wide">Пригласить друга</button><button id="btnHaveInvite" class="btn big wide">У меня есть приглашение</button></details></div>
       <div id="lobbyError" class="error"></div>
       <div id="bgHint" class="hint hidden"></div>
     </div>
@@ -70,14 +68,14 @@
       <button class="link back" data-back>← Назад</button>
       <h2>Приглашение</h2>
       <p id="hostInfo" class="info">Готовлю приглашение…</p>
-      <details><summary>Показать текстовый код</summary><textarea id="offerOut" class="code" readonly rows="4"></textarea></details>
+      <textarea id="offerOut" class="code" readonly rows="4"></textarea>
       <div class="row">
         <button id="btnShareOffer" class="btn primary" disabled>Отправить…</button>
-        <button type="button" class="btn primary" data-invite-source="offerOut">Отправить приглашение файлом</button> <button id="btnCopyOffer" class="btn" disabled>Скопировать</button>
+        <button id="btnCopyOffer" class="btn" disabled>Скопировать</button>
       </div>
       <h3>Ответ друга</h3>
       <p class="muted small">Скопируй ответ (ALOA.…) и вернись сюда — он вставится сам. Или вставь вручную:</p>
-      <button type="button" class="btn" data-open-invite>Открыть файл ответа</button> <textarea id="answerIn" class="code" rows="3" placeholder="ALOA.…"></textarea>
+      <textarea id="answerIn" class="code" rows="3" placeholder="ALOA.…"></textarea>
       <div class="row">
         <button id="btnPasteAnswer" class="btn">Вставить</button>
         <button id="btnApplyAnswer" class="btn primary" disabled>Подключиться</button>
@@ -97,10 +95,10 @@
       </div>
       <p id="guestInfo" class="info"></p>
       <div id="guestAnswerBlock" class="hidden">
-        <details><summary>Показать текстовый код</summary><textarea id="answerOut" class="code" readonly rows="4"></textarea></details>
+        <textarea id="answerOut" class="code" readonly rows="4"></textarea>
         <div class="row">
           <button id="btnShareAnswer" class="btn primary">Отправить…</button>
-          <button type="button" class="btn primary" data-invite-source="answerOut">Отправить ответ файлом</button> <button id="btnCopyAnswer" class="btn">Скопировать</button>
+          <button id="btnCopyAnswer" class="btn">Скопировать</button>
         </div>
       </div>
       <div class="error" data-err></div>
@@ -493,7 +491,7 @@
   </div>
 </div>
 
-<div id="groupManualReply" class="modal hidden"><div class="modal-box fc-box"><h3>Ответ на приглашение в группу</h3><p>Отправь ответ позвавшему. После применения ответа вы соединитесь.</p><details><summary>Показать текстовый код</summary><textarea id="groupManualReplyCode" readonly></textarea></details><button type="button" class="btn primary" data-invite-source="groupManualReplyCode">Отправить ответ файлом</button> <button id="groupManualReplyCopy" type="button" class="btn primary">Скопировать ответ</button><button id="groupManualReplyClose" type="button" class="btn">Закрыть</button></div></div>
+<div id="groupManualReply" class="modal hidden"><div class="modal-box fc-box"><h3>Ответ на приглашение в группу</h3><p>Отправь ответ позвавшему. После применения ответа вы соединитесь.</p><textarea id="groupManualReplyCode" readonly></textarea><button id="groupManualReplyCopy" type="button" class="btn primary">Скопировать ответ</button><button id="groupManualReplyClose" type="button" class="btn">Закрыть</button></div></div>
 <!-- групповой звонок: позвать друзей, входящее приглашение -->
 <div id="gPick" class="modal hidden">
   <div class="modal-box fc-box">
@@ -501,9 +499,9 @@
     <details class="adv"><summary>Приглашение по коду</summary>
       <p class="muted small">Можно соединиться без добавления в друзья. Код действует 5 минут.</p>
       <button id="frGroupManualCreate" type="button" class="btn">Создать приглашение</button>
-      <details><summary>Показать текстовый код</summary><textarea id="frGroupManualOffer" readonly placeholder="Приглашение в группу"></textarea></details>
-      <button type="button" class="btn primary" data-invite-source="frGroupManualOffer">Отправить приглашение файлом</button> <button id="frGroupManualCopy" type="button" class="btn" disabled>Скопировать приглашение</button>
-      <button type="button" class="btn" data-open-invite>Открыть файл ответа</button> <textarea id="frGroupManualAnswer" placeholder="Вставь ответ участника"></textarea>
+      <textarea id="frGroupManualOffer" readonly placeholder="Приглашение в группу"></textarea>
+      <button id="frGroupManualCopy" type="button" class="btn" disabled>Скопировать приглашение</button>
+      <textarea id="frGroupManualAnswer" placeholder="Вставь ответ участника"></textarea>
       <button id="frGroupManualApply" type="button" class="btn" disabled>Применить ответ</button>
       <p class="muted small">Тебя пригласили? Вставь приглашение ниже и отправь полученный ответ позвавшему.</p>
       <textarea id="groupManualInput" placeholder="ALOGI.…"></textarea>
@@ -686,7 +684,5 @@
 <script src="app.js"></script>
 <script src="account-ui.js"></script>
 <script src="pilot.js"></script>
-<dialog id="inviteFilePrompt"><h2 id="inviteFileWho"></h2><button class="btn primary" id="inviteFileAccept">Ответить на звонок</button> <button class="btn" id="inviteFileDecline">Отклонить</button></dialog>
-<script src="invite-file.js"></script>
 </body>
 </html>
