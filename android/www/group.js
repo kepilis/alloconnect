@@ -27,6 +27,7 @@ const G = {
   lostTimers: new Map(),
   tiles: new Map(),     // id → плитка
   nickCache: new Map(),
+  friendAddedBy: new Set(),
   conv: null, invite: null, share: null, focus: null, joinTimer: null, stopMyMeter: null, manualPending: null, chatOpen: false, unread: 0,
 };
 
@@ -132,7 +133,7 @@ async function grpManualRead(text, kind) {
   if (!m) throw new Error('Нужен полный код приглашения в группу');
   let d;
   try { d = JSON.parse(await inflate(b64uDec(m[1]))); } catch { throw new Error('Код группы повреждён'); }
-  if (!Number.isFinite(d.at) || !ID_RE.test(String(d.nonce || '')) || d.v !== 1 || !grpGid(d.gid) || !ID_RE.test(String(d.id || '')) || !/^v=0/.test(String(d.sdp || '')) || Math.abs(Date.now() - d.at) > 5 * 60_000) throw new Error('Код группы повреждён или устарел');
+  if (!Number.isFinite(d.at) || !ID_RE.test(String(d.nonce || '')) || d.v !== 1 || !grpGid(d.gid) || !ID_RE.test(String(d.id || '')) || !/^v=0/.test(String(d.sdp || '')) || Math.abs(Date.now() - d.at) > 15 * 60_000) throw new Error('Код группы повреждён или устарел');
   return d;
 }
 async function grpManualCreate() {
@@ -184,7 +185,7 @@ async function grpManualJoin(text) {
     $('gPick').classList.add('hidden');
     $('groupManualReply').classList.remove('hidden');
     autoCopy($('groupManualReplyCode').value, $('groupManualReplyCopy'));
-    p.timer = setTimeout(() => { if (!p.connected) grpLeave('Ответ на приглашение не был применён'); }, 90_000);
+    p.timer = setTimeout(() => { if (!p.connected) grpLeave('Ответ на приглашение не был применён'); }, 15 * 60_000);
   } catch (e) { if (p) grpClosePeer(p); grpLeave('Не удалось ответить на приглашение: ' + e.message); }
 }
 async function grpManualApply(text) {
@@ -588,6 +589,59 @@ function grpRejectPeer(p, why) {
   grpClosePeer(p);
   grpMemberGone(p.id, why, true);
 }
+const grpFriendAdding = new Set();
+async function grpSendHello(p, friendAdded = false) {
+  const gid = G.gid;
+  const info = await alo.friendsInfo().catch(() => null);
+  if (!G.active || G.gid !== gid || p.closed || !p.connected || grpViewPeer(p.id) !== p) return;
+  grpSend(p, { t: 'hello', fwd: 1, cam: 1, camOn: CAM.on, nick: S.nick, muted: S.muted, deaf: S.deafened,
+    sharing: !!G.share, name: '', perm: grpMyPerm(), av: myAvatar?.hash || '', members: grpRosterList(),
+    ...(info?.id === grpMe() ? { friendContact: { id: info.id, addrs: (info.addrs || []).slice(0, 8) } } : {}),
+    ...(friendAdded ? { friendAdded: 1 } : {}) });
+}
+async function grpAddFriend(id) {
+  if (isFriend(id)) return true;
+  const p = grpViewPeer(id), gid = G.gid, nick = grpNick(id);
+  if (!G.active || !G.members.has(id) || id === grpMe() || !p?.connected || p.closed || !p.friendContact || grpFriendAdding.has(id)) {
+    toast('Участник сейчас недоступен для добавления'); return false;
+  }
+  grpFriendAdding.add(id);
+  try {
+    const r = await alo.friendsAdd({ id, nick, addrs: p.friendContact.addrs });
+    if (!r?.ok) { toast('Не удалось добавить'); return false; }
+    if (G.active && G.gid === gid && G.members.has(id)) {
+      const live = grpViewPeer(id);
+      if (live?.connected && !live.closed) await grpSendHello(live, true);
+    }
+    toast(`${nick} теперь в друзьях`);
+    return true;
+  } catch { toast('Не удалось добавить. Попробуй ещё раз'); return false; }
+  finally { grpFriendAdding.delete(id); }
+}
+function grpReceiveFriendContact(p, d) {
+  if (!G.active || !G.members.has(p.id) || !p.connected || p.closed || grpViewPeer(p.id) !== p) return;
+  const contact = d.friendContact;
+  if (contact?.id === p.id && Array.isArray(contact.addrs)) p.friendContact = { id: p.id, addrs: contact.addrs.slice(0, 8) };
+  if (d.friendAdded !== 1 || G.friendAddedBy.has(p.id)) return;
+  G.friendAddedBy.add(p.id);
+  const nick = grpNick(p.id), text = `${nick} добавил тебя в друзья`;
+  toast(text); sound('msg');
+  if (document.hidden && myPresence !== 'dnd') alo.notifyMsg({ nick, text: 'Добавил тебя в друзья — открой группу, чтобы добавить в ответ' });
+  if (!G.conv) return;
+  const notice = document.createElement('div');
+  notice.className = 'msg sys'; notice.textContent = text + ' ';
+  if (!isFriend(p.id) && p.friendContact) {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'btn small-btn'; button.textContent = 'Добавить в ответ';
+    button.onclick = async () => {
+      button.disabled = true;
+      const ok = await grpAddFriend(p.id);
+      button.textContent = ok ? 'В друзьях' : 'Добавить в ответ'; button.disabled = ok;
+    };
+    notice.appendChild(button);
+  }
+  G.conv.box.appendChild(notice); scrollEnd(G.conv, true);
+}
 function grpVerified(p) {
   p.connected = true;
   if (!p.virt) grpFwdDirectUp(p.id);
@@ -600,7 +654,7 @@ function grpVerified(p) {
   G.lostAt.delete(p.id);
   clearTimeout(G.lostTimers.get(p.id));
   G.lostTimers.delete(p.id);
-  grpSend(p, { t: 'hello', fwd: 1, cam: 1, camOn: CAM.on, nick: S.nick, muted: S.muted, deaf: S.deafened, sharing: !!G.share, name: '', perm: grpMyPerm(), av: myAvatar?.hash || '', members: grpRosterList() });
+  grpSendHello(p);
   if (G.share) grpTuneAll();
   L('grp', { open: p.id.slice(0, 8), peers: G.peers.size, back, virt: !!p.virt });
   grpSys((back ? `${grpNick(p.id)} снова на связи` : `${grpNick(p.id)} в звонке`) + (p.virt ? ` (через ${grpNick(p.via)})` : ''));
@@ -622,6 +676,7 @@ function grpOnData(p, d) {
   switch (d.t) {
     case 'hello':
       if (!isFriend(p.id) && G.members.has(p.id)) G.members.get(p.id).nick = grpClean(d.nick) || G.members.get(p.id).nick;
+      grpReceiveFriendContact(p, d);
       p.muted = !!d.muted; p.deaf = !!d.deaf;
       p.peerCam = d.cam === 1 && !p.virt;
       p.peerFwd = d.fwd === 1;
@@ -633,12 +688,13 @@ function grpOnData(p, d) {
       grpRender();
       return;
     case 'av-want': { const f = myAvatarFile(); if (f) p.chan.queue([f], 'avatar'); return; }
+    case 'av-hash': if(!p.virt&&isFriend(p.id))onPeerAvatarHash(p.id,String(d.av||'').slice(0,32),()=>grpSend(p,{t:'av-want'}));return;
     case 'chat-op': applyOp(G.conv,d,p.id);return;
     case 'member': if (grpAddMember({ id: d.id, nick: d.nick, via: d.via || p.id }, true)) { grpRender(); grpSyncPeers(); } return;
     case 'gone': if (d.id !== grpMe() && G.members.has(d.id) && !grpOpen(d.id)) grpMemberGone(d.id, 'вышел'); return;
     case 'relay': grpRelay(p.id, d); return;
     case 'sig': grpOnSig(p.id, d, false); return;
-    case 'state': p.muted = !!d.muted; p.deaf = !!d.deaf; grpRender(); return;
+    case 'state': p.muted = !!d.muted; p.deaf = !!d.deaf; if(typeof d.avatarEmotion==='string')window.talkingAvatar?.emotion(G.tiles.get(p.id),d.avatarEmotion);grpRender(); return;
     case 'screen': grpOnScreen(p, !!d.on, d.name, d.perm); grpRender(); return;
     case 'gdraw': case 'gptr': case 'gptr-off': case 'gclear': case 'greact': grpOnMark(p, d); return;
     case 'ctl-req': grpSend(p, { t: 'ctl-deny', why: 'телефоном управлять нельзя' }); return;
@@ -657,12 +713,13 @@ function grpOnData(p, d) {
       const text = String(d.text || '').slice(0, 2000);
       if (!text) return;
       const mid = cleanMid(d.mid) || newMid();
+      if(G.conv.msgs?.get(mid)?.e.who===p.id||histGet(G.conv.id).some(e=>e.mid===mid&&e.who===p.id))return;
       const re = reIn(d.re);
       if(re)re.by=d.re.mine?p.id:(G.conv.msgs.get(re.mid)?.e.who||'peer');
       const ts = Number(d.ts) || Date.now();
       chatMsg(G.conv, grpNick(p.id), text, false, ts, null, { mid, re,who:p.id });
       record(G.conv, { mid, ts, who: p.id, nick: grpNick(p.id), type: 'text', text, re: re || undefined });
-      sound('msg');
+      if(myPresence!=='dnd')sound('msg');
       grpBumpUnread();
       return;
     }
@@ -1250,7 +1307,7 @@ function grpRenderNow() {
   const grid = $('gGrid');
   const me = grpMe();
   const ids = [me, ...[...G.members.keys()].filter((id) => id !== me)];
-  for (const [id, el] of G.tiles) if (!G.members.has(id) && id !== me) { el.remove(); G.tiles.delete(id); }
+  for (const [id, el] of G.tiles) if (!G.members.has(id) && id !== me) { window.talkingAvatar?.reset(el);el.remove(); G.tiles.delete(id); }
   ids.forEach((id, i) => {
     const el = grpTile(id);
     const p = grpViewPeer(id); // прямой или через мост
@@ -1290,6 +1347,8 @@ function grpRenderNow() {
   grpUpdateControls();
 }
 function grpReset() {
+  for(const tile of G.tiles.values())window.talkingAvatar?.reset(tile);
+  G.friendAddedBy.clear();
   if(typeof composers!=='undefined'&&composers.grp.bar)setCompose(composers.grp,null);
   if (G.manualPending?.p) grpClosePeer(G.manualPending.p);
   G.manualPending = null;

@@ -7,7 +7,7 @@
    те же сообщения в канале друзей (call/answer/decline/busy/cancel/dm/rtc-restart).
    ========================================================= */
 const $ = (id) => document.getElementById(id);
-const VERSION = '0.16.21';
+const VERSION = '0.16.22';
 
 /* ---------- Лог (без IP, переписки и кодов) ---------- */
 function L(tag, data) { alo.log(String(tag).slice(0, 20), typeof data === 'string' ? data : JSON.stringify(data)); }
@@ -19,6 +19,7 @@ window.addEventListener('error', (e) => L('error', `${e.message} @ ${e.filename}
 window.addEventListener('unhandledrejection', (e) => L('error', 'unhandled: ' + (e.reason?.stack || e.reason)));
 
 const HOST_CONNECT_TIMEOUT = 25000;
+const MANUAL_INVITE_TIMEOUT = 15 * 60_000;
 const GUEST_CONNECT_TIMEOUT = 120000;
 
 /* ---------- Настройки ---------- */
@@ -535,6 +536,7 @@ async function startInvite() {
     const code = await packCode('I', sdp, S.nick);
     if (S.callSetup !== setup || S.pc !== pc) return;
     $('offerOut').value = code;
+    if (!S.friendCall) armConnectTimer(MANUAL_INVITE_TIMEOUT);
     ownCodes.add(code);
     for (const id of ['btnCopyOffer', 'btnShareOffer', 'btnApplyAnswer']) $(id).disabled = false;
     updateService();
@@ -543,7 +545,7 @@ async function startInvite() {
     const c = countCandidates(sdp);
     L('invite', { role: 'host', codeLen: code.length, candidates: c, stun: res.list, gatherMs: res.r.ms });
     setInfo('hostInfo', (c.srflx || c.relay
-      ? 'Приглашение скопировано. Нажми «Отправить…» и выбери друга в мессенджере. Когда он пришлёт ответ — скопируй его и вернись сюда.'
+      ? 'Отправь приглашение другу. Ждём ответ до 15 минут.'
       : 'Внешний адрес не определился (STUN недоступен) — сработает только через Tailscale или локальную сеть.') + stunNote(res.list));
   } catch (e) {
     if (S.callSetup !== setup) return;
@@ -621,15 +623,15 @@ async function makeAnswer(text) {
     L('invite', { role: 'guest', codeLen: ans.length, ownCandidates: countCandidates(pc.localDescription.sdp), friendCandidates: countCandidates(code.sdp), stun: res.list, gatherMs: res.r.ms });
     if (S.friendCall) {
       const fc = S.friendCall;
-      const r = await alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'answer', code: ans }) });
+      const r = await sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'answer', code: ans }) });
       if (S.callSetup !== setup || S.pc !== pc || S.friendCall !== fc) return;
       if (!r.ok) { endFriendCall(`Не удалось ответить ${fc.nick}: ${r.error || 'нет связи'}`); return; }
     } else {
       $('guestAnswerBlock').classList.remove('hidden');
       autoCopy(ans, $('btnCopyAnswer'));
-      setInfo('guestInfo', `Ответ скопирован — нажми «Отправить…» и перешли его ${S.friendNick}. Ждём, когда он его применит…` + stunNote(res.list));
+      setInfo('guestInfo', 'Отправь другу файл ответа и оставь приложение открытым. На обмен есть 15 минут.' + stunNote(res.list));
     }
-    armConnectTimer(GUEST_CONNECT_TIMEOUT);
+    armConnectTimer(S.friendCall ? GUEST_CONNECT_TIMEOUT : MANUAL_INVITE_TIMEOUT);
   } catch (e) {
     if (S.callSetup !== setup) return;
     console.error(e);
@@ -715,6 +717,7 @@ function onData(d) {
       break;
     case 'state':
       setFriendBadges(d.muted, d.deaf);
+      if(S.connected&&S.peerIdent&&typeof d.avatarEmotion==='string')window.talkingAvatar?.emotion($('friendCard'),d.avatarEmotion);
       break;
     case 'ident':
       onPeerIdent(d);
@@ -723,6 +726,7 @@ function onData(d) {
       onPeerIdentProof(d);
       break;
     case 'friend-added':
+      if(S.peerIdent)S.peerIdent.addedMe=true;
       toast(`${S.friendNick} добавил тебя в друзья`);
       if (S.peerIdent && !isFriend(S.peerIdent.id)) $('btnAddFriend').textContent = '➕ Добавить в ответ';
       break;
@@ -738,8 +742,8 @@ function onData(d) {
       chatMsg(S.callConv, S.friendNick, text, false, d.ts, null, { mid, re });
       record(S.callConv, { mid, ts: Number(d.ts) || Date.now(), who: 'peer', nick: S.friendNick, type: 'text', text, re: re || undefined });
       noteUnseen(S.callConv, mid);
-      sound('msg');
-      if (!S.chatOpen) { bumpUnread(); toast(`💬 ${S.friendNick}: ${text.slice(0, 60)}`); }
+      if(myPresence!=='dnd')sound('msg');
+      if (!S.chatOpen) { bumpUnread();if(myPresence!=='dnd')toast(`💬 ${S.friendNick}: ${text.slice(0, 60)}`); }
       break;
     }
     case 'read': onReadMids(S.callConv, d.mids); break;
@@ -790,7 +794,7 @@ function onData(d) {
       send({ t: 'ctl-deny', why: 'с телефона управление недоступно' });
       break;
     case 'perm': // что друг разрешил поверх своего экрана
-      S.friendPerm = { draw: d.draw !== false, react: !!d.react, ctl: d.ctl !== false, vid: d.vid === 1, mediaLong: d.mediaLong === 1, ops: d.ops === 1 };
+      S.friendPerm = { draw: d.draw !== false, react: !!d.react, ctl: d.ctl !== false, vid: d.vid === 1, mediaLong: d.mediaLong === 1, mediaMax: Number.isSafeInteger(d.mediaMax) && d.mediaMax > 0 ? Math.min(d.mediaMax, 512 * 1048576) : 0, ops: d.ops === 1 };
       if (!S.friendPerm.draw && (tools.mode === 'draw' || tools.mode === 'ptr')) tools.mode = null;
       updateToolbar();
       break;
@@ -833,6 +837,9 @@ function attachRemoteVoice(stream) {
 
 // delay — дать последнему сообщению («bye») уйти; состояние звонка очищается сразу
 function closePc(delay = 0) {
+  cancelPlacement();
+  window.mobileAvatar?.close();
+  window.talkingAvatar?.reset($('meCard'));window.talkingAvatar?.reset($('friendCard'));
   watchTogether.reset();
   stopShare(true);
   const { pc, dc, fdc, fileChan: chan } = S;
@@ -871,7 +878,7 @@ function friendGone(reason, cause = 'network') {
     $('waitText').textContent = `${nick} больше не в звонке — ждём, может вернуться`;
     sysMsg(`${reason}. Ждём — ${nick} может вернуться, или позвони снова.`);
     setStatus('waiting', `Ждём ${nick}…`);
-    alo.friendsSend({ id, msg: { t: 'call-wait' } }); // у него в лобби появится «Вернуться»
+    sendFriendPacket({ id, msg: { t: 'call-wait' } }); // у него в лобби появится «Вернуться»
   } else {
     $('waitText').textContent = `${nick} больше не в звонке. Вернуться в этот звонок нельзя — вы не в друзьях`;
     sysMsg(`${reason}. Вернуться в этот звонок нельзя — вы не в друзьях. После звонка добавьте друг друга, чтобы созваниваться в один клик.`);
@@ -1733,7 +1740,7 @@ function openPlacer(file, vinfo) {
   el.className = 'placer';
   const media = vinfo ? `<video src="${url}" muted loop playsinline autoplay></video>` : `<img src="${url}" alt="">`;
   const vidCtl = vinfo
-    ? `<label class="placer-snd"><input type="checkbox" class="placer-sound"> 🔊</label><input type="range" class="placer-vol" min="0" max="100" step="5"><b class="placer-volval small"></b>`
+    ? `<label class="placer-snd"><input type="checkbox" class="placer-sound"> 🔊</label><input type="range" class="placer-vol" min="0" max="100" step="5"><b class="placer-volval small"></b>${/^video\//.test(file.type)?'<label class="placer-snd"><input type="checkbox" class="placer-video-bg" disabled> Убрать фон видео</label><small class="placer-video-bg-status" role="status"></small>':''}`
     : '';
   el.innerHTML = `<div class="placer-box">${media}</div>` +
     `<div class="placer-bar"><span class="placer-hint small">Двигай пальцем · размер — ползунок</span><input type="range" class="placer-size" min="5" max="90" step="1">` +
@@ -1748,7 +1755,7 @@ function openPlacer(file, vinfo) {
   if (!vinfo) {
     const img = el.querySelector('img');
     img.onload = () => { if (placer?.el === el) { placer.aspect = img.naturalHeight / Math.max(1, img.naturalWidth); layoutPlacer(); } };
-  } else applyPreviewVol();
+  } else {applyPreviewVol();bindMobileVideoBackground(placer);}
   const box = el.querySelector('.placer-box');
   let drag = null;
   box.addEventListener('pointerdown', (e) => { e.preventDefault(); try { box.setPointerCapture(e.pointerId); } catch { /* */ } drag = { sx: e.clientX, sy: e.clientY, x: placer.x, y: placer.y }; });
@@ -1773,10 +1780,11 @@ function openPlacer(file, vinfo) {
   el.querySelector('.placer-rr').onclick = () => rot(placer.r + 90);
   // ✂ Фон (ПК 1.21): однотонный фон по краям — прозрачный (картинки и гифки); второе нажатие — вернуть исходник
   const bgBtn = el.querySelector('.placer-bg');
-  if(bgBtn){const mode=document.createElement('select');mode.className='placer-bg-mode';mode.setAttribute('aria-label','Способ удаления фона');for(const [value,text] of [['normal','Обычный фон'],['person','Нейросеть: человек'],['object','Нейросеть: предмет']]){const o=document.createElement('option');o.value=value;o.textContent=text;mode.appendChild(o);}bgBtn.before(mode);}
+  if(bgBtn){const mode=document.createElement('select');mode.className='placer-bg-mode';mode.setAttribute('aria-label','Способ удаления фона');for(const [value,text] of [['normal','Обычный фон'],['person','Нейросеть: человек'],['object','Нейросеть: предмет'],['birefnet','Высокое качество — BiRefNet Lite']]){const o=document.createElement('option');o.value=value;o.textContent=text;mode.appendChild(o);}bgBtn.before(mode);}
   if (bgBtn) bgBtn.onclick = async () => {
     const p = placer;
-    if (!p || p.bgBusy) return;
+    if (!p) return;
+    if(p.bgBusy){p.bgAbort?.abort();return;}
     if (p.orig) {
       URL.revokeObjectURL(p.url);
       Object.assign(p, { file: p.orig.file, url: URL.createObjectURL(p.orig.file), orig: null });
@@ -1785,13 +1793,15 @@ function openPlacer(file, vinfo) {
       return;
     }
     p.bgBusy = true;
-    bgBtn.textContent = '✂ …';
+    const abort=p.bgAbort=new AbortController(),mode=el.querySelector('.placer-bg-mode').value,sendButton=el.querySelector('.placer-send');
+    const stop=()=>{if(AI_WEB.kind===mode)aiStopWorker();};abort.signal.addEventListener('abort',stop,{once:true});
+    bgBtn.textContent = 'Отменить обработку';sendButton.disabled=true;el.querySelector('.placer-bg-mode').disabled=true;
     try {
       const kind = window.sniffImage?.(new Uint8Array(await p.file.slice(0, 256 * 1024).arrayBuffer()));
       const type = kind?.mime || p.file.type;
-      const mode=el.querySelector('.placer-bg-mode')?.value||'normal';
-      if(mode!=='normal')await aiPrepare(mode);
-      let r = mode==='normal' ? await window.removeBg?.(p.file,type) : await window.removeBgAi?.(p.file,type,mode,(i,n)=>{bgBtn.textContent=i+'/'+n;});
+      if(mode!=='normal')await aiPrepare(mode,{signal:abort.signal});abort.signal.throwIfAborted();
+      let r = mode==='normal' ? await window.removeBg?.(p.file,type) : await window.removeBgAi?.(p.file,type,mode,(i,n)=>{bgBtn.textContent='Отменить · '+i+'/'+n;},384,abort.signal);
+      abort.signal.throwIfAborted();
       if (mode==='normal' && r && r.blob.size > 7.5 * 1024 * 1024) r = await window.removeBg?.(p.file, type, 40, 360); // у друга лимит 8 МБ
       if (placer !== p) return;
       if (!r || r.share < 0.02) { toast(mode==='normal'?'Однотонного фона по краям не нашлось':'Нейросеть не выделила фон на этом изображении'); return; }
@@ -1804,7 +1814,7 @@ function openPlacer(file, vinfo) {
       el.querySelector('img').src = p.url;
       bgBtn.classList.add('on');
       L('screenimg', { bgRemoved: Math.round(r.share * 100) });
-    } catch (e) { toast('Не получилось убрать фон: ' + (e.message || e)); } finally { p.bgBusy = false; bgBtn.textContent = '✂ Фон'; }
+    } catch (e) { if(e.name!=='AbortError'&&placer===p)toast('Не получилось убрать фон: ' + (e.message || e)); } finally { abort.signal.removeEventListener('abort',stop);p.bgBusy = false;p.bgAbort=null;bgBtn.textContent='✂ Фон';sendButton.disabled=false;el.querySelector('.placer-bg-mode').disabled=false; }
   };
   el.querySelector('.placer-send').onclick = commitPlacement;
   el.querySelector('.placer-cancel').onclick = cancelPlacement;
@@ -1836,6 +1846,7 @@ function layoutPlacer() {
 
 function cancelPlacement() {
   if (!placer) return;
+  placer.bgAbort?.abort();
   const v = placer.el.querySelector('video');
   if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
   placer.el.remove();
@@ -1853,7 +1864,12 @@ function placeEcho(box, pl, aspect) {
 
 function commitPlacement() {
   if (!placer) return;
+  if(placer.bgBusy){toast('Дождись завершения обработки или отмени её');return;}
   const p = placer;
+  if (p.vid && S.friendPerm?.mediaMax && p.file.size > S.friendPerm.mediaMax) {
+    toast('Устройство друга принимает видео до ' + fmtSize(S.friendPerm.mediaMax));
+    return;
+  }
   const frame=p.el.querySelector('.placer-frame').checked,nick=p.el.querySelector('.placer-nick').checked;
   store.set('settings',{...settings(),mediaFrame:frame,mediaNick:nick});
   const pl = { x: n4(p.x), y: n4(p.y), w: n4(p.w), frame,nick,...(p.r ? { r: p.r } : {}) };
@@ -2444,7 +2460,7 @@ function leaveCall() {
   L('call', { leave: true });
   camReset();
   S.peerCam = false;
-  if (S.waiting) { alo.friendsSend({ id: S.waiting.id, msg: { t: 'call-closed' } }); S.waiting = null; }
+  if (S.waiting) { sendFriendPacket({ id: S.waiting.id, msg: { t: 'call-closed' } }); S.waiting = null; }
   $('waitBar').classList.add('hidden');
   $('btnAddFriend').classList.add('hidden');
   S.peerIdent = null;
@@ -2645,6 +2661,7 @@ const HIST_MAX = 400;
 function newConvBox() { const b = document.createElement('div'); b.className = 'conv'; return b; }
 function getConv(id, nick) {
   if (!id) return null;
+  id = contactId(id);
   let c = convs.get(id);
   if (!c) { c = { id, nick: nick || 'Друг', box: newConvBox(), loaded: false, unread: 0, pending: [] }; convs.set(id, c); }
   if (nick) c.nick = nick;
@@ -2726,6 +2743,9 @@ function scrollEnd(conv, force) {
 }
 const newMid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 function histGet(id) { return window.accountLabData?.ready?accountLabData.getHistory(id):store.get('hist.' + id, []); }
+function contactHistory(id) {
+  return typeof ContactDevices === 'undefined' ? foldOps(histGet(id)) : ContactDevices.history(contactIds(id).map(value=>({id:value,rows:histGet(value)})));
+}
 function accountHistorySet(id,rows){if(window.accountLabData?.ready)return accountLabData.setHistory(id,rows);store.set('hist.'+id,rows)}
 function record(conv, entry) {
   if (!conv) return;
@@ -2741,14 +2761,17 @@ function recordStatus(conv, mid, st) {
   const h = histGet(conv.id);
   const e = h.find((x) => x.mid === mid);
   if (e) { e.st = st; accountHistorySet(conv.id, h); }
+  else record(conv, {type:'status',ref:mid,st});
 }
 function clearHistory(conv) {
   if (!conv?.id) return;
   clearComposeReferences(conv);
   pauseMediaIn(conv.box, true);
-  historyFiles.clear(conv.id).catch(e=>L('history',{fileClearError:String(e.message)}));
-  store.del('hist.' + conv.id);
-  window.accountLabData?.ready&&accountLabData.clearHistory(conv.id);
+  for(const id of contactIds(conv.id)){
+    historyFiles.clear(id).catch(e=>L('history',{fileClearError:String(e.message)}));
+    store.del('hist.' + id);
+    window.accountLabData?.ready&&accountLabData.clearHistory(id);
+  }
   conv.box.replaceChildren();
   conv.msgs?.clear?.();
   conv.loaded = true;
@@ -2774,7 +2797,7 @@ function confirmBtn(btn, ask, act) {
 function loadHistory(conv) {
   if (!conv?.id || conv.loaded) return;
   conv.loaded = true;
-  const items = foldOps(histGet(conv.id));
+  const items = contactHistory(conv.id);
   const frag = document.createElement('div');
   for (const e of items) {
     const mine = e.who === 'me';
@@ -2787,9 +2810,9 @@ function loadHistory(conv) {
     }
     else if (e.type === 'file') {
       const placeholder=chatMsg(conv, who, e.st ? '🙂 Стикер' : '📄 '+(e.name||'файл'), mine, e.ts, frag, { ...opt, type:'file',etext:e.name||'файл' });
-      const epoch=historyFiles.stamp(conv.id);
-      historyFiles.get(conv.id,e.mid).then(saved=>{
-        if(!saved||e.deleted||epoch!==historyFiles.stamp(conv.id)||!placeholder.parentNode)return;
+      const source=e._historyId||conv.id,epoch=historyFiles.stamp(source);
+      historyFiles.get(source,e.mid).then(saved=>{
+        if(!saved||e.deleted||epoch!==historyFiles.stamp(source)||!placeholder.parentNode)return;
         const box=document.createDocumentFragment(), restored=fileBubble({...conv,box},who,saved.meta,mine,{...opt,restored:true});
         restored.done(URL.createObjectURL(saved.blob),saved.blob);placeholder.replaceWith(...box.childNodes);
       }).catch(err=>L('history',{fileLoadError:String(err.message)}));
@@ -2895,7 +2918,7 @@ function flushRead(conv) {
   if (!conv?.unseen?.length || !convVisible(conv)) return;
   const mids = conv.unseen.splice(0, 200);
   if (S.inCall && S.callConv === conv && S.connected) send({ t: 'read', mids });
-  else if (conv.id) alo.friendsSend({ id: conv.id, msg: { t: 'dm-read', mids } });
+  else if (conv.id) sendFriendPacket({ id: conv.id, msg: { t: 'dm-read', mids } });
 }
 function flushReadAll() { for (const c of convs.values()) flushRead(c); if (S.callConv && !S.callConv.id) flushRead(S.callConv); }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(flushReadAll, 300); });
@@ -3005,7 +3028,7 @@ function renderReacts(conv, el, e) {
 function canOps(conv) {
   if(G.active && G.conv===conv)return true;
   if (S.inCall && S.callConv === conv) return !!S.friendPerm?.ops;
-  const f = friendsList.find((x) => x.id === conv.id);
+  const f = contactFriend(conv.id);
   return !f?.ver || verGe(f.ver, '1.14.0');
 }
 function cleanOp(o) {
@@ -3018,17 +3041,17 @@ function cleanOp(o) {
 async function sendMsgOp(conv, raw) {
   const op = cleanOp({ ...raw, ts: Date.now() });
   if (!op || !conv) return false;
-  if (op.op !== 'react' && window.accountLab?.ownsRelayedDm?.(conv.id, op.ref)) {
+  if (op.op !== 'react' && contactIds(conv.id).some(id=>window.accountLab?.ownsRelayedDm?.(id, op.ref))) {
     toast('Сообщение можно изменить или удалить на компьютере, через который оно отправлено');
     return false;
   }
   if (!canOps(conv)) { toast(`У ${conv.nick} старая версия alloconnect — это заработает, когда он обновится`); return false; }
   let ok = false;
   const queued=conv.msgs?.get(op.ref)?.el.querySelector('.tick')?.dataset.state==='queued';
-  if(queued&&conv.id){const r=await alo.friendsSend({id:conv.id,msg:{t:'dm-op',...op}});ok=!!r.ok;if(!ok){toast(r.error||'Не удалось изменить сообщение в очереди');return false;}}
+  if(queued&&conv.id){const r=await sendFriendPacket({id:conv.id,msg:{t:'dm-op',...op}});ok=!!r.ok;if(!ok){toast(r.error||'Не удалось изменить сообщение в очереди');return false;}}
   else if(G.active && G.conv===conv){grpSendAll({t:'chat-op',...op});ok=true;}
   else if (S.inCall && S.callConv === conv && S.dc?.readyState === 'open') { send({ t: 'chat-op', ...op }); ok = true; }
-  else if (conv.id) { const r = await alo.friendsSend({ id: conv.id, msg: { t: 'dm-op', ...op } }); ok = !!r.ok; if(!ok&&r.error){toast(r.error);return false;} }
+  else if (conv.id) { const r = await sendFriendPacket({ id: conv.id, msg: { t: 'dm-op', ...op } }); ok = !!r.ok; if(!ok&&r.error){toast(r.error);return false;} }
   if (!ok) { toast(`Не доставлено — ${conv.nick} не в сети`); return false; }
   applyOp(conv, op, 'me');
   return true;
@@ -3045,7 +3068,7 @@ function applyOp(conv, raw, by) {
       it.e.react = { ...(it.e.react || {}) };
       if (op.e) it.e.react[by] = op.e; else delete it.e.react[by];
       renderReacts(conv, it.el, it.e);
-      if (by === 'peer' && op.e && it.e.who === 'me') {
+      if (by === 'peer' && op.e && it.e.who === 'me'&&myPresence!=='dnd') {
         const visible = (dmOpen === conv && $('dm').classList.contains('active')) || (S.inCall && S.callConv === conv && S.chatOpen);
         if (!visible) toast(`${conv.nick}: ${op.e} на «${snip(it.e.text, 40)}»`);
       }
@@ -3058,7 +3081,7 @@ function applyOp(conv, raw, by) {
       markEdited(it.el);
     } else if (op.op === 'del') renderDeleted(it.el, it.e);
   }
-  if(op.op==='del'&&conv.id&&(it||histGet(conv.id).some(e=>e.mid===op.ref&&e.who===by))) historyFiles.remove(conv.id,op.ref).catch(()=>{});
+  if(op.op==='del'&&conv.id){const ids=new Set(contactIds(conv.id).filter(id=>histGet(id).some(e=>e.mid===op.ref&&e.who===by)));if(it)ids.add(conv.id);for(const id of ids)historyFiles.remove(id,op.ref).catch(()=>{});}
   record(conv, { type: 'op', op: op.op, ref: op.ref, who: by, e: op.e, text: op.text, ts: op.ts });
 }
 // история: действия применяются к записям, к которым относятся (как это делает ПК при загрузке)
@@ -3231,7 +3254,7 @@ function runSearch(sr) {
   box.replaceChildren();
   if (!conv?.id || q.length < 2) return;
   const ql = q.toLowerCase();
-  const list = foldOps(histGet(conv.id)).filter((e) => !e.deleted && (e.type === 'text' || e.type === 'file') && String(e.text || e.name || '').toLowerCase().includes(ql)).reverse().slice(0, 50);
+  const list = contactHistory(conv.id).filter((e) => !e.deleted && (e.type === 'text' || e.type === 'file') && String(e.text || e.name || '').toLowerCase().includes(ql)).reverse().slice(0, 50);
   if (!list.length) { box.appendChild(Object.assign(document.createElement('div'), { className: 'ms-none', textContent: 'Ничего не нашлось' })); return; }
   for (const r of list) {
     const row = document.createElement('button');
@@ -3864,7 +3887,7 @@ function refreshAvatars() {
 function onPeerAvatarHash(id, av, want) {
   if (!id) return;
   const cur = friendAvatar(id);
-  if (!av) { if (cur) { store.del('av.' + id); avCache.set(id, null); refreshAvatars(); } return; }
+  if (!av) { if (cur) { store.del('av.' + id);URL.revokeObjectURL(cur.url); avCache.set(id, null); refreshAvatars(); } return; }
   if (!cur || cur.hash !== av) want();
 }
 async function onAvatarFile(id, blob, meta) {
@@ -3872,26 +3895,35 @@ async function onAvatarFile(id, blob, meta) {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   const hash = await sha16(bytes);
   store.set('av.' + id, { hash, mime: meta.mime, b64: bytesToB64(bytes) });
+  const old=avCache.get(id);if(old?.url)URL.revokeObjectURL(old.url);
   avCache.set(id, { hash, url: URL.createObjectURL(blob) });
   refreshAvatars();
 }
 function myAvatarFile() {
   return myAvatar ? new File([b64ToBytes(myAvatar.b64)], 'avatar', { type: myAvatar.mime }) : null;
 }
+async function saveAvatarMotion(bytes,mime){
+  const hash=await sha16(bytes),next={hash,mime,b64:bytesToB64(bytes)};
+  store.set('av.me',next);
+  if(myAvatar?.url)URL.revokeObjectURL(myAvatar.url);
+  myAvatar=next;refreshAvatars();announceAvatar(hash);
+  if(window.accountLab?.engine.account)try{await window.accountLab.sync.mutate(async()=>{});}catch{toast('Аватарка сохранена здесь; синхронизация повторится после восстановления связи');}
+  return hash;
+}
 async function pickAvatar(file) {
   if (!file) return;
-  if (!/^image\/(png|jpeg|webp|gif|bmp)$/.test(file.type)) { toast('Нужна картинка: png, jpg, webp или gif'); return; }
   let bytes, mime;
   try {
-    if (file.type === 'image/gif') {
+    const kind=window.sniffImage?.(new Uint8Array(await file.slice(0,256*1024).arrayBuffer()));if(!kind){toast('Нужна картинка: png, jpg, webp или gif');return;}
+    if (kind.animated) {
       // как у ПК 1.17: большая гифка уменьшается сама (gif-shrink.js). Друзья принимают до 2 МБ, но своя хранится
       // в localStorage (~5 МБ на всё, там же история) — держим 1 МБ
       const AV_LIMIT = 1024 * 1024;
       if (file.size > 60 * 1024 * 1024) { toast('Гифка больше 60 МБ — выбери поменьше'); return; }
-      if (file.size <= AV_LIMIT) bytes = new Uint8Array(await file.arrayBuffer());
+      if (kind.mime==='image/gif'&&file.size <= AV_LIMIT) bytes = new Uint8Array(await file.arrayBuffer());
       else {
         toast('Гифка большая — уменьшаю…');
-        bytes = await window.shrinkGif?.(file, AV_LIMIT);
+        bytes = await window.shrinkGif?.(file, AV_LIMIT,kind.mime);
         if (!bytes) { toast('Не получилось уменьшить гифку — выбери поменьше'); return; }
         L('avatar', { gifShrunk: true, fromKB: Math.round(file.size / 1024), toKB: Math.round(bytes.length / 1024) });
       }
@@ -3902,18 +3934,12 @@ async function pickAvatar(file) {
       const side = Math.min(bmp.width, bmp.height);
       const c = document.createElement('canvas');
       c.width = 256; c.height = 256;
-      c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 256, 256);
+      try{c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 256, 256);}finally{bmp.close();}
       const blob = await new Promise((r) => c.toBlob(r, 'image/webp', 0.9));
-      bytes = new Uint8Array(await blob.arrayBuffer());
+      if(!blob)throw Error('Не удалось подготовить аватарку');bytes = new Uint8Array(await blob.arrayBuffer());
       mime = blob.type || 'image/webp';
     }
-    const hash = await sha16(bytes);
-    if (myAvatar?.url) URL.revokeObjectURL(myAvatar.url);
-    myAvatar = { hash, mime, b64: bytesToB64(bytes) };
-    store.set('av.me', { hash, mime, b64: myAvatar.b64 });
-    refreshAvatars();
-    if(window.accountLab?.engine.account)await window.accountLab.sync.mutate(async()=>{});
-    announceAvatar(hash);
+    await saveAvatarMotion(bytes,mime);
     L('avatar', { set: true });
     toast('Аватарка сохранена — друзья увидят её при следующей связи');
   } catch (e) { toast('Не получилось: ' + (e.message || e)); }
@@ -3928,12 +3954,96 @@ async function clearAvatar() {
 }
 function announceAvatar(hash) {
   if (S.connected) send({ t: 'av-hash', av: hash });
+  if(G.active)grpSendAll({t:'av-hash',av:hash});
   for (const l of links.values()) { try { if (l.dc.readyState === 'open') l.dc.send(JSON.stringify({ t: 'ident', av: hash })); } catch { /* */ } }
 }
 
 /* =========================================================
    Друзья: список, звонок в один клик, входящие
    ========================================================= */
+// Contact identity is separate from the authenticated endpoint used by WebRTC.
+function contactId(id){return window.accountLab?.contacts?.canonical(id)||id;}
+function contactIds(id){return window.accountLab?.contacts?.ids(id)||[id];}
+function contactFriends(){return window.accountLab?.contacts?.list()||friendsList;}
+function contactFriend(id){return contactFriends().find(f=>f.id===contactId(id));}
+function contactRoute(id){return window.accountLab?.contacts?.route(id)||id;}
+function contactSame(a,b){return !!a&&!!b&&contactId(a)===contactId(b);}
+async function sendToFriend(id,msg){
+ const contacts=window.accountLab?.contacts;
+ const raw=(target,body)=>typeof window.duo?.onFriendMsg==='function'?window.duo.friendsSend(target,body):alo.friendsSend({id:target,msg:body});
+ if(!contacts)return raw(id,msg);
+ const fc=S.friendCall;
+ if(msg.t==='call'&&fc?.dir==='out'&&fc.cid===msg.cid)return contacts.fork.offer(fc,msg.rejoin?[id]:contactIds(id),msg);
+ if(msg.t==='cancel'&&fc?.dir==='out'&&fc.cid===msg.cid){await contacts.fork.cancel(fc);return {ok:true};}
+ if(['dm','dm-op','dm-read'].includes(msg.t))return contacts.send(id,msg);
+ return raw(id,msg);
+}
+function sendFriendPacket({id,msg}){return sendToFriend(id,msg);}
+function contactCallMessage(id,msg){
+ const contacts=window.accountLab?.contacts,fc=S.friendCall;
+ if(!contacts)return false;
+ if(msg.t==='contact-call-pick-v1'){
+  if(validCallAttempt(msg.cid)&&contacts.fork.select(fc,id,msg))void contacts.rawSend(id,{t:'contact-call-grant-v1',cid:msg.cid}).catch(()=>{});
+  return true;
+ }
+ if(msg.t==='contact-call-grant-v1'){
+  if(fc?.dir==='in'&&fc.id===id&&fc.multi&&fc.picking&&fc.cid===msg.cid){fc.granted=true;fc.picking=false;clearTimeout(fc.timer);acceptCall();}
+  return true;
+ }
+ if(msg.t==='answer'&&fc?.targets&&(fc.targets.length>1||msg.cid!=null)){
+  if(!/^ALOA\./.test(String(msg.code||''))||!contacts.fork.select(fc,id,msg)||fc.answerReceived)return true;
+  fc.answerReceived=true;
+ }
+ if((msg.t==='busy'||msg.t==='decline')&&fc?.targets&&contacts.fork.reject(fc,id,msg))return true;
+ if(msg.t==='cancel'&&msg.taken===1&&fc?.dir==='in'&&fc.id===id&&fc.cid===msg.cid){rememberCallCancel(id,msg);endFriendCall('Ответили на другом устройстве');return true;}
+ return false;
+}
+function contactPickCall(fc){
+ const contacts=window.accountLab?.contacts;
+ if(!fc.multi||fc.granted||!contacts)return false;
+ if(fc.picking)return true;fc.picking=true;stopRing();
+ $('callSub').textContent='Подтверждаем ответ…';
+ clearTimeout(fc.timer);fc.timer=setTimeout(()=>{if(S.friendCall===fc)endFriendCall('Не удалось подтвердить ответ — позвоните снова');},15000);
+ void contacts.rawSend(fc.id,{t:'contact-call-pick-v1',cid:fc.cid}).catch(()=>{});
+ return true;
+}
+async function contactRemove(id){
+ const ids=contactIds(id);
+ for(const target of ids){const result=typeof window.duo?.onFriendMsg==='function'?await duo.friendsRemove(target):await alo.friendsRemove({id:target});if(result===false||result?.ok===false)throw Error('Не удалось удалить контакт');}
+}
+function contactUnread(id){return [...new Set(contactIds(id).map(v=>convs.get(v)).filter(Boolean))].reduce((n,c)=>n+(c.unread||0),0);}
+function appendContactDevices(name,friend){
+ if(!friend.devices||friend.devices.length<2)return;
+ const details=document.createElement('details'),summary=document.createElement('summary');
+ details.className='friend-devices';summary.textContent=friend.devices.length+' устройства';details.appendChild(summary);
+ for(const device of friend.devices){const row=document.createElement('small');row.className=device.online?'device-online':'device-offline';row.textContent=(device.kind==='phone'?'Телефон':'ПК')+' — '+(device.online?'в сети':'не в сети');details.appendChild(row);}
+ details.onclick=event=>event.stopPropagation();name.appendChild(details);
+}
+let contactRefresh=Promise.resolve();
+window.addEventListener('contact-devices-change',()=>{contactRefresh=contactRefresh.then(refreshContactConversations).catch(()=>{});});
+async function refreshContactConversations(){
+ const visible=typeof dmOpen!=='undefined'?dmOpen:null;
+ const buckets=new Map();
+ for(const c of new Set(convs.values())){const key=contactId(c.id),list=buckets.get(key)||[];list.push(c);buckets.set(key,list);}
+ for(const [id,list] of buckets){
+  const c=list.find(v=>v.id===id)||list[0],members=contactIds(id).join('|');
+  if(list.length===1&&c.contactMembers===members)continue;
+  if(c.loading)await c.loading;
+  c.id=id;c.contactMembers=members;c.unread=list.reduce((n,v)=>n+(v.unread||0),0);
+  const draft=typeof dmDrafts!=='undefined'?(dmDrafts.get(visible)||dmDrafts.get(c)||list.map(v=>dmDrafts.get(v)).find(Boolean)):null;
+  for(const old of list){if(S.callConv===old)S.callConv=c;if(visible===old)dmOpen=c;
+   if(typeof clearConvMedia==='function')clearConvMedia(old);else{pauseMediaIn(old.box,true);old.box.replaceChildren();old.msgs?.clear();}
+  }
+  for(const [key,value] of convs)if(list.includes(value))convs.delete(key);
+  convs.set(id,c);c.loaded=false;await loadHistory(c);
+  if(typeof composers!=='undefined')for(const cp of Object.values(composers))if(list.includes(cp.owner)&&cp.mode){cp.owner=c;cp.item=c.msgs?.get(cp.item?.e.mid);if(!cp.item||cp.item.e.deleted)setCompose(cp,null);}
+  if(draft&&typeof dmDrafts!=='undefined'){draft.item=c.msgs?.get(draft.item?.e.mid)||null;if(!draft.item||draft.item.e.deleted){draft.mode=null;draft.item=null;}dmDrafts.set(c,draft);}
+  if(typeof dmOpen!=='undefined'&&dmOpen===c)mountConv(c,$('dmMessages'));
+  else if(S.callConv===c&&S.inCall)mountConv(c,$('messages'));
+ }
+ renderFriends();updateDmHead();
+}
+
 let friendsList = [];
 let myIdent = null;
 const isFriend = (id) => friendsList.some((f) => f.id === id);
@@ -3969,7 +4079,7 @@ function renderFriends() {
   box.classList.toggle('hidden', friendsList.length === 0);
   const list = $('friendsList');
   list.innerHTML = '';
-  const sorted = [...friendsList].filter(f=>!window.accountLab?.ownDeviceIds().includes(f.id)).sort((a, b) => (b.online - a.online) || a.nick.localeCompare(b.nick));
+  const sorted = contactFriends().filter(f=>!window.accountLab?.ownDeviceIds().includes(f.id)).sort((a, b) => (b.online - a.online) || a.nick.localeCompare(b.nick));
   for (const f of sorted) {
     const row = document.createElement('div');
     row.className = 'friend' + (f.online ? ' online' : '');
@@ -3986,8 +4096,9 @@ function renderFriends() {
     name.className = 'fname';
     name.textContent = f.nick;
     const st = document.createElement('small');
-    st.textContent = f.online ? (presenceNames[f.presence]||'В сети') + (f.act?.game ? ` · 🎮 ${f.act.game}` : '') : (f.lastSeen ? 'не в сети' : 'ещё не был в сети');
+    st.textContent = f.online ? (presenceNames[f.presence]||'В сети') + (f.act?.game ? ` · 🎮 ${f.act.game}` : '') : (f.checking ? 'проверяем связь…' : f.lastSeen ? 'не в сети' : 'ещё не был в сети');
     name.appendChild(st);
+    appendContactDevices(name,f);
     name.onclick = () => friendMenu(f);
     const chat = document.createElement('button');
     chat.className = 'btn fchat';
@@ -4006,8 +4117,8 @@ function renderFriends() {
 function friendMenu(f) {
   const nick = prompt(`Имя друга (пусто — удалить ${f.nick} из друзей):`, f.nick);
   if (nick == null) return;
-  if (!nick.trim()) { if (confirm(`Удалить ${f.nick} из друзей?`)) alo.friendsRemove({ id: f.id }).then(()=>{const conv=getConv(f.id);for(const e of histGet(f.id)){if(e.st==='queued'){const item=conv.msgs?.get(e.mid);if(item){item.el.querySelector('.tick')?.remove();markUndelivered(item.el);}recordStatus(conv,e.mid,'fail');}}}).catch(e=>toast(e.message||'Не удалось удалить контакт')); return; }
-  alo.friendsRename({ id: f.id, nick: nick.trim().slice(0, 24) });
+  if (!nick.trim()) { if (confirm(`Удалить ${f.nick} из друзей?`)) contactRemove(f.id).then(()=>{const conv=getConv(f.id);for(const e of histGet(f.id)){if(e.st==='queued'){const item=conv.msgs?.get(e.mid);if(item){item.el.querySelector('.tick')?.remove();markUndelivered(item.el);}recordStatus(conv,e.mid,'fail');}}}).catch(e=>toast(e.message||'Не удалось удалить контакт')); return; }
+  Promise.all(contactIds(f.id).map(id=>alo.friendsRename({ id, nick: nick.trim().slice(0, 24) }))).catch(e=>toast(e.message));
 }
 
 // Keep unfinished forms intact while an incoming call owns the screen.
@@ -4071,7 +4182,7 @@ function endFriendCall(text) {
 }
 async function callFriend(id, rejoin = false) {
   if (S.busy || S.pc || S.friendCall || S.inCall) return;
-  const f = friendsList.find((x) => x.id === id);
+  const f = contactFriend(id);
   if (!f) return;
   S.nick = $('nick').value.trim() || 'Без имени';
   if (S.rejoin?.id === id) { S.rejoin = null; showRejoin(); }
@@ -4079,7 +4190,7 @@ async function callFriend(id, rejoin = false) {
   const attempt = S.friendCall;
   attempt.setupTimer = setTimeout(() => {
     if (S.friendCall !== attempt || S.connected) return;
-    alo.friendsSend({ id: attempt.id, msg: callEnvelope(attempt, { t: 'cancel' }) });
+    sendFriendPacket({ id: attempt.id, msg: callEnvelope(attempt, { t: 'cancel' }) });
     endFriendCall('Не удалось установить звонок — попробуйте снова');
   }, 65000);
   L('friend-call', { out: true, friendOnline: f.online, addrKinds: f.addrKinds });
@@ -4091,14 +4202,14 @@ async function sendFriendInvite(code) {
   const fc = S.friendCall;
   if (!fc || fc.dir !== 'out') return; // встречный звонок уже принят — своё приглашение не шлём
   $('callSub').textContent = 'Отправляю вызов…';
-  const r = await alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'call', code, nick: S.nick, ...(fc.rejoin ? { rejoin: 1 } : {}) }) });
+  const r = await sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'call', code, nick: S.nick, ...(fc.rejoin ? { rejoin: 1 } : {}) }) });
   if (S.friendCall !== fc) return;
   if (!r.ok) { endFriendCall(`${fc.nick} не отвечает — у него закрыт alloconnect или до него не достучаться`); return; }
   $('callSub').textContent = 'Вызов доставлен — ждём ответа';
   startRing('out');
   fc.timer = setTimeout(() => {
     if (S.friendCall !== fc) return;
-    alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
+    sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
     endFriendCall(`${fc.nick} не ответил`);
   }, 40000);
 }
@@ -4137,8 +4248,10 @@ function callWasCancelled(id, msg) {
 }
 
 function onFriendMsg({ id, msg }) {
+  if (!msg || typeof msg !== 'object' || msg.t === 'contact-devices-v1') return;
+  if (contactCallMessage(id,msg)) return;
   if (!msg || typeof msg !== 'object') return;
-  const f = friendsList.find((x) => x.id === id);
+  const f = contactFriend(id);
   const nick = f?.nick || String(msg.nick || 'Друг').slice(0, 24);
   const fc = S.friendCall;
   L('friend-msg', { t: msg.t, from: id.slice(0, 8) });
@@ -4210,7 +4323,7 @@ function incomingCall(id, nick, msg, age) {
     if (!/^ALOI\./.test(String(msg.code || ''))) return;
     clearTimeout(fc.timer);
     stopRing();
-    S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), code: msg.code, accepted: true };
+    S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), multi: msg.multi === 1, code: msg.code, accepted: true };
     showCallModal('in', nick);
     $('callSub').textContent = 'Соединяемся…';
     $('btnCallAccept').classList.add('hidden');
@@ -4225,10 +4338,10 @@ function incomingCall(id, nick, msg, age) {
     acceptRejoin(id, nick, msg.code, msg);
     return;
   }
-  if (S.inCall || S.busy || S.pc || fc || G.active || G.invite) { alo.friendsSend({ id, msg: callEnvelope(msg, { t: 'busy' }) }); return; }
+  if (S.inCall || S.busy || S.pc || fc || G.active || G.invite) { sendFriendPacket({ id, msg: callEnvelope(msg, { t: 'busy' }) }); return; }
   if (!/^ALOI\./.test(String(msg.code || ''))) return;
   alo.clearPendingCall();
-  S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), code: msg.code };
+  S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), multi: msg.multi === 1, code: msg.code };
   updateService();
   closeDm();
   showCallModal('in', nick);
@@ -4236,7 +4349,7 @@ function incomingCall(id, nick, msg, age) {
   const incoming = S.friendCall;
   incoming.timer = setTimeout(() => {
     if (S.friendCall === incoming && !incoming.accepted) {
-      alo.friendsSend({ id, msg: callEnvelope(incoming, { t: 'decline' }) });
+      sendFriendPacket({ id, msg: callEnvelope(incoming, { t: 'decline' }) });
       endFriendCall(`Пропущенный звонок от ${nick}`);
     }
   }, Math.max(5000, 40000 - age));
@@ -4245,6 +4358,7 @@ function incomingCall(id, nick, msg, age) {
 function acceptCall() {
   const fc = S.friendCall;
   if (!fc || fc.dir !== 'in' || fc.accepted) return;
+  if (contactPickCall(fc)) return;
   suspendCallOverlays();
   fc.accepted = true;
   clearTimeout(fc.timer);
@@ -4259,13 +4373,13 @@ function acceptCall() {
 function declineCall() {
   const fc = S.friendCall;
   if (!fc) return;
-  alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'decline' }) });
+  sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'decline' }) });
   endFriendCall();
 }
 function cancelCall() {
   const fc = S.friendCall;
   if (!fc) return;
-  alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
+  sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
   endFriendCall();
 }
 
@@ -4362,14 +4476,17 @@ function acceptPeerIdent(d) {
     $('btnAddFriend').classList.remove('hidden');
   }
 }
+const mobileFriendAdding=new Set();
 async function addPeerFriend() {
-  if (!S.peerIdent) return;
-  const r = await alo.friendsAdd({ id: S.peerIdent.id, nick: S.friendNick, addrs: S.peerIdent.addrs });
-  if (!r.ok) { toast('Не удалось добавить'); return; }
-  send({ t: 'friend-added' });
-  $('btnAddFriend').classList.add('hidden');
-  setTimeout(sendCallPath, 300);
-  toast(`${S.friendNick} в друзьях — в следующий раз звони прямо из списка`);
+  const peer=S.peerIdent,pc=S.pc,nick=S.friendNick;
+  if(!peer||!S.connected||S.dc?.readyState!=='open'||isFriend(peer.id)||mobileFriendAdding.has(peer.id))return false;
+  mobileFriendAdding.add(peer.id);$('btnAddFriend').disabled=true;
+  try{
+    const r=await alo.friendsAdd({id:peer.id,nick,addrs:peer.addrs});if(r===false||r?.ok!==true)throw Error('Не удалось добавить');
+    if(S.pc===pc&&S.peerIdent===peer&&S.connected){send({t:'friend-added'});$('btnAddFriend').classList.add('hidden');setTimeout(()=>{if(S.pc===pc&&S.peerIdent===peer)sendCallPath()},300);}
+    toast(`${nick} в друзьях — в следующий раз звони прямо из списка`);return true;
+  }catch(error){toast(error.message||'Не удалось добавить');return false;}
+  finally{mobileFriendAdding.delete(peer.id);$('btnAddFriend').disabled=false;}
 }
 
 /* =========================================================
@@ -4429,7 +4546,7 @@ async function doIceRestart() {
     await g;
     if (S.pc !== pc) return;
     const sdp = bitrateHints(opusStereo(minifySdp(pc.localDescription.sdp)));
-    const r = await alo.friendsSend({ id, msg: { t: 'rtc-restart', sdp } });
+    const r = await sendFriendPacket({ id, msg: { t: 'rtc-restart', sdp } });
     L('reconnect', { offerSent: !!r.ok, error: r.ok ? undefined : r.error });
   } catch (e) { L('reconnect', { offerFailed: e.message }); }
 }
@@ -4449,7 +4566,7 @@ async function onRtcRestart(id, msg) {
     await g;
     if (S.pc !== pc) return;
     if (S.reconnecting) S.reconnecting.applied = true;
-    const r = await alo.friendsSend({ id, msg: { t: 'rtc-restart-ans', sdp: bitrateHints(opusStereo(minifySdp(pc.localDescription.sdp))) } });
+    const r = await sendFriendPacket({ id, msg: { t: 'rtc-restart-ans', sdp: bitrateHints(opusStereo(minifySdp(pc.localDescription.sdp))) } });
     L('reconnect', { answerSent: !!r.ok });
   } catch (e) { L('reconnect', { answerFailed: e.message }); }
 }
@@ -4487,7 +4604,7 @@ function restoreDmDraft(conv) {
   $('dmInput').value = draft?.text || '';
 }
 function openDm(id) {
-  const f = friendsList.find((x) => x.id === id);
+  const f = contactFriend(id);
   if (!f) return;
   const conv = getConv(id, f.nick);
   const changed = dmOpen !== conv;
@@ -4506,7 +4623,7 @@ function openDm(id) {
 }
 function updateDmHead() {
   if (!dmOpen) return;
-  const f = friendsList.find((x) => x.id === dmOpen.id);
+  const f = contactFriend(dmOpen.id);
   $('dmSub').textContent = f?.online ? 'в сети' + (f.act?.game ? ` · 🎮 ${f.act.game}` : '')
     : window.accountLab?.canRouteDm?.(dmOpen.id) ? 'нет прямой связи — попробуем через привязанный ПК'
     : 'не в сети — сообщение дойдёт, когда друг будет доступен';
@@ -4535,13 +4652,13 @@ async function dmSendText() {
   m.classList.add('sending');
   record(conv, { mid, ts, who: 'me', nick: S.nick, type: 'text', text, re: re || undefined });
   const message = { t: 'dm', mid, text, ts, nick: S.nick, re: reOut(re) };
-  const r = await window.accountLab?.routeDm?.(conv.id, message) ?? await alo.friendsSend({ id: conv.id, msg: message });
+  const r = contactIds(conv.id).length>1 ? await sendFriendPacket({ id:conv.id,msg:message }) : await window.accountLab?.routeDm?.(conv.id, message) ?? await sendFriendPacket({ id: conv.id, msg: message });
   m.classList.remove('sending');
-  if (!r.ok) { markUndelivered(m); recordStatus(conv, mid, 'fail'); } else {const previous=foldOps(histGet(conv.id)).find(e=>e.mid===mid)?.st;const delivered=previous==='sent'||previous==='read';const state=previous==='read'?'read':r.queued&&!delivered?'queued':'sent';setTickEl(m,state);recordStatus(conv,mid,state);}
+  if (!r.ok) { markUndelivered(m); recordStatus(conv, mid, 'fail'); } else {const previous=contactHistory(conv.id).find(e=>e.mid===mid)?.st;const delivered=previous==='sent'||previous==='read';const state=previous==='read'?'read':r.queued&&!delivered?'queued':'sent';setTickEl(m,state);recordStatus(conv,mid,state);}
 }
 function applyLinkedDmSent(id, mid) {
   const conv = getConv(id);
-  if (foldOps(histGet(id)).some(e => e.mid === mid && e.st === 'read')) return;
+  if (contactHistory(id).some(e => e.mid === mid && e.st === 'read')) return;
   const element = conv.msgs?.get(mid)?.el;
   if (element) { element.classList.remove('sending'); setTickEl(element, 'sent'); }
   recordStatus(conv, mid, 'sent');
@@ -4563,6 +4680,7 @@ function onDmText(id, nick, msg) {
 // новое сообщение не на виду → счётчик, звук; окно свёрнуто — уведомление (текст его уже показал Android)
 function dmNotice(conv, text, notify = true) {
   const visible = (dmOpen === conv && $('dm').classList.contains('active')) || (S.inCall && S.callConv === conv && S.chatOpen);
+  if(myPresence==='dnd'){if(!visible){conv.unread++;renderFriends();}return;}
   if (!visible) { conv.unread++; renderFriends(); toast(`💬 ${conv.nick}: ${String(text).slice(0, 60)}`); }
   sound('msg');
   if (notify && document.hidden && myPresence!=='dnd') alo.notifyMsg({ nick: conv.nick, text: String(text).slice(0, 200) });
@@ -4613,6 +4731,7 @@ function dropLink(id, l, why) {
 }
 
 async function getLink(id) {
+  id = contactRoute(id);
   const ex = links.get(id);
   if (ex) return ex;
   const lid = newMid();
@@ -4623,7 +4742,7 @@ async function getLink(id) {
     return l.pc;
   }, async (pc) => { await pc.setLocalDescription(await pc.createOffer()); }, (pc) => links.get(id)?.pc === pc);
   if (!res || !l || links.get(id) !== l) return links.get(id) || Promise.reject(new Error('связь прервалась'));
-  const r = await alo.friendsSend({ id, msg: { t: 'link-offer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
+  const r = await sendFriendPacket({ id, msg: { t: 'link-offer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
   if (!r.ok) { dropLink(id, l, 'друг не в сети'); throw new Error('друг не в сети'); }
   return l;
 }
@@ -4648,7 +4767,7 @@ async function onLinkOffer(id, msg) {
       await pc.setLocalDescription(await pc.createAnswer());
     }, (pc) => links.get(id)?.pc === pc, { answer: true });
     if (!res || links.get(id) !== l) return;
-    const r = await alo.friendsSend({ id, msg: { t: 'link-answer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
+    const r = await sendFriendPacket({ id, msg: { t: 'link-answer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
     if (!r.ok) dropLink(id, l, 'друг не ответил');
   } catch (e) { L('link', { answerFailed: e.message }); if (l) dropLink(id, l, 'ошибка'); }
 }
@@ -4662,8 +4781,8 @@ async function onLinkAnswer(id, msg) {
 async function dmSendFiles(list, extra = {}) {
   const conv = dmOpen;
   if (!conv || !list.length) return;
-  if (S.connected && S.fileChan && S.callConv?.id === conv.id) { S.fileChan.queue(list, 'chat', extra); return; } // уже в звонке с ним
-  const f = friendsList.find((x) => x.id === conv.id);
+  if (S.connected && S.fileChan && contactSame(S.callConv?.id,conv.id)) { S.fileChan.queue(list, 'chat', extra); return; } // уже в звонке с ним
+  const f = contactFriend(conv.id);
   if (!f?.online) { toast(`${conv.nick} не в сети — файл можно отправить, когда он в сети`); return; }
   toast('Соединяюсь с ' + conv.nick + '…');
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -4829,7 +4948,7 @@ function bind() {
     const push = () => alo.friendsNick({ nick: $('nick').value.trim() }).catch(() => {});
     $('nick').addEventListener('input', () => {
       const v = $('nick').value.trim();
-      store.set('nick', v);
+      try{store.set('nick',v);$('nickSaveState').textContent='Имя сохранено';}catch{$('nickSaveState').textContent='Не удалось сохранить имя';return;}
       if (!S.inCall) S.nick = v || S.nick;
       clearTimeout(t);
       t = setTimeout(push, 800);
@@ -4944,6 +5063,7 @@ function bind() {
     if (closeButton) { $(closeButton).click(); return; }
     if (!$('clipModal').classList.contains('hidden')) { closeClipPreview(); return; }
     if(window.accountLab?.closePanel?.())return;
+    if(window.mobileAvatar?.close())return;
     if (window.talkingAvatar?.closeEditor()) return;
     if (!$('settings').classList.contains('hidden')) { closeSettings(); return; }
     if (!$('stickerPicker').classList.contains('hidden')) { $('stkClose').click(); return; }
@@ -4979,7 +5099,7 @@ async function takePending() {
   const r = await alo.takePendingCall();
   if (r?.call?.id) {
     const { id, msg, age } = r.call;
-    const f = friendsList.find((x) => x.id === id);
+    const f = contactFriend(id);
     incomingCall(id, f?.nick || String(msg.nick || 'Друг').slice(0, 24), msg, Number(age) || 0);
   }
 }
@@ -5352,6 +5472,8 @@ let shareIn = null; // { files: File[], text }
 async function onShared(incoming) {
   const r = incoming?.files ? incoming : await alo.takeShared();
   if (!r || (!r.files?.length && !r.text)) { if (r?.tooBig) toast('Слишком большой файл — отправь через 📎 в чате'); return; }
+  const invite = r.files?.find(file => /\.alo$/i.test(file.name));
+  if (invite) { await window.readAloInvite(invite); return; }
   shareIn = r;
   if (r.tooBig) toast('Что-то больше 200 МБ — его отправь через 📎 в чате');
   L('share-in', { files: r.files.length, text: !!r.text });
@@ -5449,6 +5571,7 @@ function shareToFriend(id) {
 }
 
 function bindProfile() {
+  window.mobileAvatar?.init();
   alo.on('shared', () => onShared());
   $('btnRejoin').onclick = () => rejoinCall();
   $('rejoinClose').onclick = () => { S.rejoin = null; showRejoin(); };
@@ -5462,14 +5585,7 @@ function bindProfile() {
   $('myAvPick').onclick = () => $('myAvFile').click();
   $('myAvFile').onchange = (e) => { pickAvatar(e.target.files[0]); e.target.value = ''; };
   $('myAvClear').onclick = () => clearAvatar();
-  $('myAvTalk').onclick = () => window.talkingAvatar.edit(myAvatarUrl(), async (bytes, mime) => {
-    const hash = await sha16(bytes);
-    if (myAvatar?.url) URL.revokeObjectURL(myAvatar.url);
-    myAvatar = { hash, mime, b64: bytesToB64(bytes) };
-    store.set('av.me', { hash, mime, b64: myAvatar.b64 }); refreshAvatars();
-    if(window.accountLab?.engine.account)await window.accountLab.sync.mutate(async()=>{});
-    announceAvatar(hash); toast('Настройка говорящей аватарки сохранена');
-  });
+  $('myAvTalk').onclick = () => window.talkingAvatar.edit(myAvatarUrl(),async(bytes,mime)=>{await saveAvatarMotion(bytes,mime);toast('Настройка движений аватарки сохранена');});
   $('ringPick').onclick = () => $('ringFile').click();
   $('ringFile').onchange = (e) => { pickRing(e.target.files[0]); e.target.value = ''; };
   $('ringClear').onclick = () => { store.del('ring.file'); renderRingName(); };
