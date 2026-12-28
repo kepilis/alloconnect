@@ -6,7 +6,9 @@ window.watchTogether = (() => {
   const $ = id => document.getElementById(id);
   const limit = 224 * 1024 * 1024;
   const chunk = 16384;
+  const channelOptions = { negotiated: true, id: 12, ordered: true };
   let channel, capable = false, session;
+  const groupLinks = new Map();
   const dialog = $('watchDialog'), video = $('watchVideo'), ink = $('watchInk');
   const clock = t => Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0');
   const status = value => { $('watchStatus').textContent = value; };
@@ -86,16 +88,15 @@ window.watchTogether = (() => {
   function end(message, notify = true) {
     const s = session;
     if (!s) return;
-    if (notify && channel?.readyState === 'open') {
-      try { channel.send(JSON.stringify({ op: 'end', id: s.id })); } catch {}
-    }
+    if (notify) for (const dc of s.group ? (s.host ? s.viewers.keys() : [s.route]) : [channel]) sendOn(dc, s, 'end');
+    session = null;
+    clearTimeout(s.timer);
     leaveFull();
     drag = null;
     dialog.classList.remove('watching');
     resize.hidden = fullButton.hidden = true;
-    session = null;
-    clearTimeout(s.timer);
     clearInterval(s.pulse);
+    for (const state of s.viewers?.values() || []) clearTimeout(state.timer);
     video.onloadedmetadata = video.onerror = null;
     video.pause();
     video.removeAttribute('src');
@@ -116,7 +117,7 @@ window.watchTogether = (() => {
   }
   function attach(pc) {
     reset();
-    const dc = pc.createDataChannel('watch-together-v1', { negotiated: true, id: 12, ordered: true });
+    const dc = pc.createDataChannel('watch-together-v1', channelOptions);
     channel = dc;
     dc.binaryType = 'arraybuffer';
     dc.onopen = () => dc.send(JSON.stringify({ op: 'hello' }));
@@ -124,13 +125,57 @@ window.watchTogether = (() => {
     dc.onmessage = e => {
       if (channel !== dc) return;
       try {
-        if (typeof e.data === 'string') receive(JSON.parse(e.data));
+        if (typeof e.data === 'string') { if (e.data.length <= 32768) receive(JSON.parse(e.data)); }
         else receiveBytes(e.data);
       } catch { end('Не удалось прочитать данные повтора'); }
     };
   }
+  function groupAvailable() {
+    return [...groupLinks.entries()].filter(([peer, dc]) => peer.connected && !peer.closed && peer.watchCap && dc.readyState === 'open');
+  }
+  function updateGroupButton() {
+    if (G.active && !$('clipModal').classList.contains('hidden')) $('clipWatch').disabled = !groupAvailable().length;
+  }
+  function attachGroup(peer) {
+    const dc = peer.pc.createDataChannel('watch-together-v1', channelOptions);
+    groupLinks.set(peer, dc);
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = updateGroupButton;
+    dc.onclose = dc.onerror = () => dropGroup(peer);
+    dc.onmessage = ({ data }) => {
+      if (!G.active || !peer.connected || peer.closed || !peer.watchCap || groupLinks.get(peer) !== dc) return;
+      try {
+        if (typeof data === 'string') { if (data.length <= 32768) receiveGroup(peer, dc, JSON.parse(data)); }
+        else if (session?.group && session.route === dc) receiveBytes(data);
+      } catch {
+        if (session?.group && session.route === dc) end('Не удалось прочитать данные повтора');
+        else if (session?.group && session.host) removeViewer(session, dc, true);
+      }
+    };
+  }
+  function dropGroup(peer) {
+    const dc = groupLinks.get(peer);
+    if (!dc) return;
+    groupLinks.delete(peer);
+    dc.onmessage = dc.onopen = dc.onclose = dc.onerror = null;
+    dc.close();
+    if (session?.group && session.host) removeViewer(session, dc);
+    else if (session?.group && session.route === dc) end('Ведущий вышел из просмотра', false);
+    updateGroupButton();
+  }
+  function resetGroup() {
+    if (session?.group) end();
+    for (const peer of groupLinks.keys()) dropGroup(peer);
+  }
+  function sendOn(dc, s, op, fields = {}) {
+    try { if (dc?.readyState === 'open') { dc.send(JSON.stringify({ id: s.id, op, ...fields })); return true; } } catch { /* связь уже закрывается */ }
+    return false;
+  }
   function send(op, fields = {}) {
-    channel.send(JSON.stringify({ id: session.id, op, ...fields }));
+    const s = session;
+    if (!s.group) channel.send(JSON.stringify({ id: s.id, op, ...fields }));
+    else if (!s.host) sendOn(s.route, s, op, fields);
+    else for (const [dc, state] of s.viewers) if (state.phase === 'watch') sendOn(dc, s, op, fields);
   }
   function deadline(s, ms = 60000) {
     clearTimeout(s.timer);
@@ -158,22 +203,98 @@ window.watchTogether = (() => {
     const k = Math.max(0, Math.min(frames.length - 1, i));
     return frames[k] + Math.min(.001, ((frames[k + 1] ?? frames[k] + .002) - frames[k]) / 2);
   }
-  function preview(file, frames = []) {
+  function preview(file, frames = [], group = false) {
     const v = $('clipVideo');
     for (const [id, step] of [['clipPrev', -1], ['clipNext', 1]]) {
       $(id).onclick = () => { v.pause(); v.currentTime = frames.length ? frameTime(frames, frameAt(frames, v.currentTime) + step) : Math.max(0, Math.min(v.duration || 0, v.currentTime + step / 30)); };
     }
-    $('clipWatch').disabled = !capable;
+    $('clipWatch').disabled = group ? !groupAvailable().length : !capable;
     $('clipWatch').onclick = () => {
-      if (!capable || session) return;
+      if (session || (group ? !G.active || !groupAvailable().length : !capable)) return;
       if (file.size > limit) { toast('Повтор слишком велик для совместного просмотра'); return; }
       const time = v.currentTime;
       v.pause();
       const s = open(crypto.randomUUID(), true, file.size, time);
       Object.assign(s, { file, frames });
+      if (group) {
+        s.group = true;
+        s.viewers = new Map();
+        for (const [, dc] of groupAvailable()) {
+          if (!sendOn(dc, s, 'invite', { size: s.size, time })) continue;
+          const state = { phase: 'invite' };
+          s.viewers.set(dc, state);
+          viewerDeadline(s, dc, state);
+        }
+        if (!s.viewers.size) end('Нет доступных участников для просмотра', false);
+        else status('Ждём участников группы');
+        return;
+      }
       status('Ждём подтверждения друга · ' + clock(time));
       send('invite', { size: file.size, time });
     };
+  }
+  function viewerDeadline(s, dc, state) {
+    clearTimeout(state.timer);
+    state.timer = setTimeout(() => removeViewer(s, dc, true), 60000);
+  }
+  function removeViewer(s, dc, notify = false) {
+    const state = s.viewers.get(dc);
+    if (!state) return;
+    clearTimeout(state.timer);
+    s.viewers.delete(dc);
+    if (notify) sendOn(dc, s, 'end');
+    if (session === s && !s.viewers.size) end('Совместный просмотр завершён', false);
+  }
+  async function uploadGroup(s, dc, state) {
+    state.phase = 'transfer';
+    viewerDeadline(s, dc, state);
+    const live = () => session === s && s.viewers.get(dc) === state && dc.readyState === 'open';
+    try {
+      const done = await uploadFile(s, dc, live, () => viewerDeadline(s, dc, state));
+      if (!done) return;
+      state.phase = 'loading';
+      sendOn(dc, s, 'complete');
+    } catch { if (session === s) removeViewer(s, dc, true); }
+  }
+
+  function startViewer(s, dc, state) {
+    if (!s.loaded || !state.ready || state.phase !== 'loading') return;
+    if (s.phase !== 'watch') activate(s, s.time);
+    const time = video.currentTime;
+    sendOn(dc, s, 'start', { time, playing: s.playing });
+    for (const mark of s.marks) sendOn(dc, s, 'mark', { frame: mark.frame, points: mark.points });
+    state.phase = 'watch';
+    clearTimeout(state.timer);
+  }
+
+  function receiveGroup(peer, dc, m) {
+    if (!m || typeof m !== 'object') return;
+    if (m.op === 'invite') {
+      if (!validInvite(m)) return;
+      if (session) { sendOn(dc, m, 'busy'); return; }
+      const s = open(m.id, false, m.size, m.time);
+      s.group = true;
+      s.route = dc;
+      status(`${grpNick(peer.id)} приглашает посмотреть повтор`);
+      return;
+    }
+    const s = session;
+    if (!s?.group || m.id !== s.id) return;
+    if (!s.host) { if (s.route === dc) receive(m); return; }
+    const state = s.viewers.get(dc);
+    if (!state) return;
+    if (m.op === 'end' || m.op === 'busy') { removeViewer(s, dc); return; }
+    if (m.op === 'accept' && state.phase === 'invite') {
+      if (s.phase === 'invite') { deadline(s); loadVideo(s, s.file); }
+      uploadGroup(s, dc, state);
+    } else if (m.op === 'ready' && state.phase === 'loading') {
+      state.ready = true;
+      startViewer(s, dc, state);
+    } else if (m.op === 'mark' && state.phase === 'watch' && validMark(s, m)) {
+      s.marks.push({ frame: m.frame, points: m.points });
+      for (const [other, viewer] of s.viewers) if (other !== dc && viewer.phase === 'watch') sendOn(other, s, 'mark', { frame: m.frame, points: m.points });
+      render();
+    }
   }
   function transferring(s) {
     s.phase = 'transfer';
@@ -190,20 +311,28 @@ window.watchTogether = (() => {
     }
     deadline(s);
   }
+  async function uploadFile(s, dc, live, onProgress) {
+    for (let i = 0; i < s.frames.length; i += 512) {
+      if (!live() || !sendOn(dc, s, 'frames', { values: s.frames.slice(i, i + 512) })) return false;
+    }
+    for (let offset = 0; offset < s.size; offset += 256 * 1024) {
+      if (!live()) return false;
+      const block = await s.file.slice(offset, offset + 256 * 1024).arrayBuffer();
+      for (let i = 0; i < block.byteLength; i += chunk) {
+        while (live() && dc.bufferedAmount > 256 * 1024) await new Promise((resolve) => setTimeout(resolve, 15));
+        if (!live()) return false;
+        dc.send(block.slice(i, i + chunk));
+      }
+      onProgress(offset + block.byteLength);
+    }
+    return live();
+  }
   async function upload(s) {
     transferring(s);
     const dc = channel;
     try {
-      for (let i = 0; i < s.frames.length; i += 512) send('frames', { values: s.frames.slice(i, i + 512) });
-      for (let offset = 0; offset < s.size; offset += 256 * 1024) {
-        const block = await s.file.slice(offset, offset + 256 * 1024).arrayBuffer();
-        for (let i = 0; i < block.byteLength; i += chunk) {
-          while (session === s && dc.bufferedAmount > 256 * 1024) await new Promise(r => setTimeout(r, 15));
-          if (session !== s) return;
-          dc.send(block.slice(i, i + chunk));
-        }
-        progress(s, offset + block.byteLength);
-      }
+      const done = await uploadFile(s, dc, () => session === s && dc.readyState === 'open', (n) => progress(s, n));
+      if (!done) return;
       send('complete');
       loadVideo(s, s.file);
     } catch { if (session === s) end('Не удалось передать повтор'); }
@@ -219,6 +348,9 @@ window.watchTogether = (() => {
     progress(s, s.bytes);
   }
   function loadVideo(s, blob) {
+    // The host already holds the File. Release the preview decoder before opening
+    // the same clip in a second player alongside the live remote video.
+    if (s.host) closeClipPreview();
     s.phase = 'loading';
     s.parts = [];
     status('Открываем видео…');
@@ -227,7 +359,8 @@ window.watchTogether = (() => {
       if (session !== s) return;
       if (!Number.isFinite(video.duration) || video.duration <= 0) { end('Не удалось определить длину повтора'); return; }
       s.loaded = true;
-      if (s.host) startWhenReady(s);
+      if (s.host && s.group) for (const [dc, state] of s.viewers) startViewer(s, dc, state);
+      else if (s.host) startWhenReady(s);
       else send('ready');
     };
     video.onerror = () => { if (session === s) end('Не удалось открыть видео'); };
@@ -240,7 +373,6 @@ window.watchTogether = (() => {
   }
   function activate(s, time) {
     clearTimeout(s.timer);
-    if (s.host) closeClipPreview();
     s.phase = 'watch';
     dialog.classList.add('watching');
     dialog.style.setProperty('--watch-aspect', String(video.videoWidth / video.videoHeight || 16 / 9));
@@ -248,6 +380,7 @@ window.watchTogether = (() => {
     $('watchPlayer').hidden = false;
     $('watchExit').textContent = 'Выйти из просмотра';
     $('watchSeek').max = video.duration;
+    for (const id of ['watchSeek', 'watchPrev', 'watchNext', 'watchPlay']) $(id).disabled = !!s.group && !s.host;
     status('');
     apply(time, false);
     if (s.host) s.pulse = setInterval(() => {
@@ -261,19 +394,24 @@ window.watchTogether = (() => {
     if (!playing) video.pause();
     video.currentTime = Math.min(video.duration, Math.max(0, time));
     if (playing) video.play().catch(err => {
-      if (session === s && s.playing && err.name !== 'AbortError') { command(video.currentTime, false); status('Нажмите ▶ для воспроизведения'); }
+      if (session !== s || !s.playing || err.name === 'AbortError') return;
+      if (s.group && !s.host) { $('watchPlay').disabled = false; status('Нажмите ▶ для воспроизведения'); }
+      else { command(video.currentTime, false); status('Нажмите ▶ для воспроизведения'); }
     });
     render();
   }
   function command(time, playing) {
-    if (session?.phase !== 'watch' || !Number.isFinite(time) || typeof playing !== 'boolean') return;
+    if (session?.phase !== 'watch' || (session.group && !session.host) || !Number.isFinite(time) || typeof playing !== 'boolean') return;
     send(session.host ? 'state' : 'request', { time, playing });
     if (session.host) apply(time, playing);
   }
+  function validInvite(m) {
+    return typeof m.id === 'string' && m.id.length <= 64 && Number.isSafeInteger(m.size) && m.size > 0 && m.size <= limit && Number.isFinite(m.time) && m.time >= 0;
+  }
   function receive(m) {
-    if (m.op === 'hello') { capable = true; $('clipWatch').disabled = false; return; }
+    if (m.op === 'hello') { if (!session?.group) { capable = true; $('clipWatch').disabled = false; } return; }
     if (m.op === 'invite') {
-      if (typeof m.id !== 'string' || m.id.length > 64 || !Number.isSafeInteger(m.size) || m.size < 1 || m.size > limit || !Number.isFinite(m.time) || m.time < 0) return;
+      if (!validInvite(m)) return;
       if (session) { channel.send(JSON.stringify({ id: m.id, op: 'busy' })); return; }
       open(m.id, false, m.size, m.time);
       status('Друг приглашает посмотреть повтор с ' + clock(m.time));
@@ -301,14 +439,17 @@ window.watchTogether = (() => {
     }
     if (s.phase === 'loading') {
       if (s.host && m.op === 'ready') { s.remoteReady = true; startWhenReady(s); }
-      if (!s.host && s.loaded && m.op === 'start') activate(s, m.time);
+      if (!s.host && s.loaded && m.op === 'start' && Number.isFinite(m.time)) {
+        activate(s, m.time);
+        if (s.group && m.playing === true) apply(m.time, true);
+      }
       return;
     }
     if (s.phase !== 'watch') return;
     if (s.host && m.op === 'request') command(m.time, m.playing);
     if (!s.host && m.op === 'state') apply(m.time, m.playing);
     if (!s.host && m.op === 'pulse' && s.playing && Number.isFinite(m.time) && Math.abs(video.currentTime - m.time) > .45) video.currentTime = m.time;
-    if (m.op === 'mark' && validMark(s, m)) { s.marks.push(m); render(); }
+    if (m.op === 'mark' && validMark(s, m)) { s.marks.push({ frame: m.frame, points: m.points }); render(); }
   }
   function validMark(s, m) {
     return s.marks.length < 512 && Number.isInteger(m.frame) && m.frame >= 0 && m.frame < s.frames.length &&
@@ -318,7 +459,7 @@ window.watchTogether = (() => {
   function render() {
     const s = session;
     if (s?.phase !== 'watch') return;
-    $('watchPlay').textContent = s.playing ? 'Пауза' : '▶ Играть';
+    $('watchPlay').textContent = s.playing && !video.paused ? 'Пауза' : '▶ Играть';
     $('watchSeek').value = video.currentTime;
     $('watchClock').textContent = clock(video.currentTime) + ' / ' + clock(video.duration);
     const rect = video.getBoundingClientRect();
@@ -371,7 +512,11 @@ window.watchTogether = (() => {
   };
   $('watchExit').onclick = () => end();
   dialog.oncancel = e => { e.preventDefault(); back(); };
-  $('watchPlay').onclick = () => command(video.ended ? 0 : video.currentTime, !session.playing);
+  $('watchPlay').onclick = () => {
+    if (session?.group && !session.host) {
+      video.play().then(() => { $('watchPlay').disabled = true; status(''); }).catch(() => {});
+    } else if (session) command(video.ended ? 0 : video.currentTime, !session.playing);
+  };
   $('watchSeek').onchange = e => command(Number(e.target.value), false);
   for (const [id, delta] of [['watchPrev', -1], ['watchNext', 1]]) {
     $(id).onclick = () => command(frameTime(session.frames, frameAt(session.frames, video.currentTime) + delta), false);
@@ -379,5 +524,5 @@ window.watchTogether = (() => {
   video.ontimeupdate = video.onseeked = render;
   video.onended = () => { if (session?.host) command(video.duration, false); };
   new ResizeObserver(render).observe(video);
-  return { attach, reset, preview, back };
+  return { attach, reset, preview, back, attachGroup, dropGroup, resetGroup, updateGroupButton };
 })();

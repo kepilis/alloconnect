@@ -30,7 +30,7 @@
     await window.accountLabData.preservePhoneHistory(checkpoint,async history=>{
      await run('unlink','readwrite',s=>s.put(history,'history'));
      localStorage.setItem(phoneHistoryMode,'pending');
-    },async()=>check(await alo.accountRecoveryReset()));
+    },async()=>{check(await alo.accountRecoveryReset());await lab.contacts?.detach();});
     await run('unlink','readwrite',s=>s.delete('history'));
     engine.account=engine.receipt=engine.syncState=engine.syncRecovery=null;
     lab.sync=new AccountNativeManager(engine,lab.api);

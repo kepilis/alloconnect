@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="account-lab.css">
 <link rel="stylesheet" href="watch-together.css">
 <link rel="stylesheet" href="pilot.css">
+<link rel="stylesheet" href="mobile-call.css">
 </head>
 <body>
 <!-- ================= Главный экран ================= -->
@@ -20,6 +21,7 @@
     <details class="pilot-profile"><summary>Профиль</summary><div class="pilot-pop"><label class="field">
         <span>Твоё имя</span>
         <input id="nick" maxlength="24" placeholder="Как тебя зовут" autocomplete="off">
+        <small id="nickSaveState" role="status" aria-live="polite">Имя сохраняется автоматически</small>
       </label>
 
       <label class="field"><span>Мой статус</span><select id="presenceMode"><option value="online">🟢 В сети</option><option value="away">🟡 Нет на месте</option><option value="invisible">⚪ Невидимка</option><option value="offline">⚫ Не в сети</option><option value="dnd">🔴 Не беспокоить</option></select></label></div></details>
@@ -29,6 +31,17 @@
   <div class="scroll">
     <!-- старт -->
     <div id="stepHome" class="step active">
+      <button type="button" id="btnInvite" class="btn primary big">Позвонить</button> <button id="btnGroup" class="btn small-btn">👥 Группа</button> <button type="button" class="btn" id="directInvitePaste">Принять приглашение из буфера</button>
+      <div class="phone-contacts">
+        <button id="contactShare" type="button" class="btn">Поделиться контактом</button>
+        <button id="inviteFileOpen" type="button" class="btn">Открыть файл .alo</button>
+        <div id="permanentContacts"></div>
+        <div id="findMePending" aria-live="polite"></div>
+        <details><summary>Звонок по двум файлам</summary>
+          <p class="muted small">Отправьте первый файл. Собеседник откроет его в AlloConnect и пришлёт ответ. Откройте ответ на этом устройстве в течение суток.</p>
+          <button id="findMeCreate" type="button" class="btn">Создать файл звонка</button>
+        </details>
+      </div>
       <!-- друг ждёт в звонке, из которого я вышел -->
       <div id="rejoinBar" class="card rejoin-bar hidden">
         <span id="rejoinText"></span>
@@ -49,7 +62,7 @@
       
       <h1 class="pilot-lobby-title">Звонки и сообщения</h1>
       <div id="friendsBox" class="card hidden">
-        <div class="card-head row-head">Друзья <button id="btnGroup" class="btn small-btn">👥 Группа</button></div>
+        <div class="card-head row-head">Друзья </div>
         <div id="friendsList"></div>
       </div>
       <div id="groupsBox" class="card hidden">
@@ -58,7 +71,7 @@
       </div>
 
       
-      <div class="pilot-connect"><button id="btnAddFriendCode" class="btn wide">➕ Добавить друга</button><details class="pilot-code"><summary>Вставить код</summary><div class="pilot-code-body"><textarea id="entryCode" rows="3" maxlength="120000" placeholder="Вставь код дружбы, звонка или группы" aria-label="Код alloconnect"></textarea><p id="entryCodeHint" class="muted small" aria-live="polite"></p><button id="entryCodeGo" type="button" class="btn primary" disabled>Продолжить</button></div></details><details class="pilot-secondary"><summary>Ещё способы подключения</summary><button id="btnManualGroup" type="button" class="btn wide">👥 Групповой звонок</button><button id="btnInvite" class="btn primary big wide">Пригласить друга</button><button id="btnHaveInvite" class="btn big wide">У меня есть приглашение</button></details></div>
+      <div class="pilot-connect"><button id="btnAddFriendCode" class="btn wide">➕ Добавить друга</button><details class="pilot-code"><summary>Вставить код</summary><div class="pilot-code-body"><textarea id="entryCode" rows="3" maxlength="120000" placeholder="Вставь код дружбы, звонка или группы" aria-label="Код alloconnect"></textarea><p id="entryCodeHint" class="muted small" aria-live="polite"></p><button id="entryCodeGo" type="button" class="btn primary" disabled>Продолжить</button></div></details><details class="pilot-secondary"><summary>Ещё способы подключения</summary><button id="btnManualGroup" type="button" class="btn wide">👥 Групповой звонок</button><button id="btnHaveInvite" class="btn big wide">У меня есть приглашение</button></details></div>
       <div id="lobbyError" class="error"></div>
       <div id="bgHint" class="hint hidden"></div>
     </div>
@@ -68,18 +81,21 @@
       <button class="link back" data-back>← Назад</button>
       <h2>Приглашение</h2>
       <p id="hostInfo" class="info">Готовлю приглашение…</p>
-      <textarea id="offerOut" class="code" readonly rows="4"></textarea>
+      <button type="button" class="btn primary big" id="directInviteCopy" disabled>Отправить приглашение</button>
+      <details><summary>Ручной обмен кодами</summary><textarea id="offerOut" class="code" readonly rows="4"></textarea>
+      <button class="btn small-btn" type="button" data-invite-source="offerOut">Отправить файлом .alo</button>
       <div class="row">
         <button id="btnShareOffer" class="btn primary" disabled>Отправить…</button>
         <button id="btnCopyOffer" class="btn" disabled>Скопировать</button>
       </div>
-      <h3>Ответ друга</h3>
+      <h3>Ответ по коду</h3>
       <p class="muted small">Скопируй ответ (ALOA.…) и вернись сюда — он вставится сам. Или вставь вручную:</p>
       <textarea id="answerIn" class="code" rows="3" placeholder="ALOA.…"></textarea>
       <div class="row">
         <button id="btnPasteAnswer" class="btn">Вставить</button>
         <button id="btnApplyAnswer" class="btn primary" disabled>Подключиться</button>
       </div>
+      </details>
       <div class="error" data-err></div>
     </div>
 
@@ -95,7 +111,8 @@
       </div>
       <p id="guestInfo" class="info"></p>
       <div id="guestAnswerBlock" class="hidden">
-        <textarea id="answerOut" class="code" readonly rows="4"></textarea>
+        <details><summary>Показать текстовый код</summary><textarea id="answerOut" class="code" readonly rows="4"></textarea></details>
+      <button class="btn small-btn" type="button" data-invite-source="answerOut">Отправить файлом .alo</button>
         <div class="row">
           <button id="btnShareAnswer" class="btn primary">Отправить…</button>
           <button id="btnCopyAnswer" class="btn">Скопировать</button>
@@ -123,6 +140,7 @@
     <span id="waitText"></span>
     <button id="btnCallAgain" class="btn primary small-btn">📞 Позвонить снова</button>
   </div>
+  <div id="callMicIssue" class="mic-issue hidden" role="status"><span>Микрофон недоступен</span><button type="button" class="btn small-btn retry-mic">Подключить</button></div>
   <div id="stage">
     <div id="people">
       <div id="friendCard" class="person">
@@ -237,34 +255,38 @@
   
 
   <nav class="controls">
-    <button id="btnMute" class="ctl" aria-label="Микрофон"><b>🎙</b><span>Микр.</span></button>
+    <button id="btnMute" class="ctl" aria-label="Микрофон"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg></b><span>Микр.</span></button>
     
-    <button id="btnChat" class="ctl"><b>💬</b><span>Чат</span><i id="chatBadge" class="badge hidden"></i></button>
-    <button id="btnScreen" class="ctl"><b>📱</b><span>Экран</span></button>
-    <button id="btnCam" class="ctl"><b>📷</b><span>Камера</span></button>
+    <button id="btnChat" class="ctl"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11a9 9 0 0 1-12 8.5L3 21l1.5-5A9 9 0 1 1 21 11zM8 10h8m-8 4h5"/></svg></b><span>Чат</span><i id="chatBadge" class="badge hidden"></i></button>
+    <button id="btnScreen" class="ctl"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18q1 0 1 1v11q0 1-1 1H3q-1 0-1-1V5q0-1 1-1M12 17v4M7 21h10M12 14V7m-3 3 3-3 3 3"/></svg></b><span>Экран</span></button>
+    <button id="btnCam" class="ctl"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h11q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2z M16 10l6-4v12l-6-4"/></svg></b><span>Камера</span></button>
     
     <details class="pilot-tools"><summary><b aria-hidden="true">♪</b><span>Звук</span></summary><div class="pilot-pop"><button id="btnSpeaker" class="ctl" aria-label="Громкая связь"><b>🔊</b><span>Динам.</span></button><button id="btnDeafen" class="ctl"><b>🎧</b><span>Звук</span></button><div id="vols" class="vols">
     <label>Голос <input id="friendVol" type="range" min="0" max="100" value="100"></label>
     <label id="screenVolRow" class="hidden">Стрим <input id="screenVol" type="range" min="0" max="100" value="100"></label>
   </div></div></details>
-    <button id="btnLeave" class="ctl hang"><b>✆</b><span>Выйти</span></button>
+    <button id="btnLeave" class="ctl hang"><b><svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17q-2 0-2-2v-2C3 6 21 6 23 13v2q0 2-2 2l-4-1q-1 0-1-2v-2q-4-1-8 0v2q0 2-1 2Z"/></svg></b><span>Выйти</span></button>
   </nav>
 </section>
 
 <!-- ================= Чат с другом без звонка ================= -->
 <!-- ================= Групповой звонок (как ПК 1.16) ================= -->
-<section id="group" class="screen">
+<section id="group" class="screen pilot-phone">
   <header class="top">
     <div class="who">
       <b>Групповой звонок</b>
-      <div id="gStatus" class="status waiting"><i></i><span>Соединяемся…</span></div>
+      <div id="gStatus" class="status waiting"><i></i><span>Соединяемся…</span><small id="gStats"></small></div>
     </div>
     <button id="btnGroupSettings" class="icon-btn settings-button" type="button" aria-label="Настройки"><span class="settings-gear" aria-hidden="true"></span></button>
-    <button id="gInviteMore" class="btn small-btn">➕ Позвать</button>
+    <button id="gInviteMore" class="btn small-btn">+ Пригласить</button>
   </header>
+  <div id="gInvites" class="hidden" aria-live="polite"></div>
+  <div id="groupMicIssue" class="mic-issue hidden" role="status"><span>Микрофон недоступен</span><button type="button" class="btn small-btn retry-mic">Подключить</button></div>
   <div id="gStage">
     <div id="gGrid" class="ggrid"></div>
+    <div id="gWaiting" class="hidden" role="status"></div>
     <div id="gChatPanel" class="hidden">
+      <div class="group-chat-head"><b>Чат группы</b><button type="button" id="gSearchBtn" class="icon-btn" aria-label="Поиск сообщений">⌕</button><button type="button" id="gChatClose" class="icon-btn" aria-label="Свернуть чат">×</button></div>
       <div id="gMessages" class="messages"></div>
       <form id="gChatForm" class="chat-form">
         <button type="button" id="gAttach" class="icon-btn" aria-label="Файл">📎</button>
@@ -275,29 +297,43 @@
     </div>
   </div>
   <!-- поверх экрана участника, открытого крупно: указка, рисунки, реакции -->
-  <div id="gTools" class="gtools hidden">
+  <div id="gTools" class="gtools hidden folded">
+    <button id="gToolToggle" class="btn small-btn" aria-expanded="false">Инструменты</button>
     <div class="row">
       <button id="gToolPtr" class="tbtn" data-m="ptr" aria-label="Указка">👆</button>
       <button id="gToolDraw" class="tbtn" data-m="draw" aria-label="Рисовать">✏️</button>
       <button id="gToolClear" class="tbtn" aria-label="Стереть рисунки">🧹</button>
+      <button id="gToolMedia" class="tbtn" aria-label="Картинка или видео на экран" title="Картинка или видео на экран">🖼️</button>
+      <input id="gMediaFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp,video/*,audio/*" hidden>
       <button id="gToolReact" class="tbtn" aria-label="Реакции">😂</button>
+      <button id="gReplay" class="tbtn hidden" aria-label="Сохранить повтор">Повтор</button>
       <button id="gToolCtl" class="tbtn" aria-label="Управление">🎮</button>
       <span id="gToolHint" class="muted small"></span>
     </div>
+    <div class="row draw-menu hidden" id="gDrawMenu"></div>
     <div id="gReactBar" class="row hidden"></div>
   </div>
-  <div id="gScreenVolRow" class="vols hidden"><label>Звук экранов <input id="gScreenVol" type="range" min="0" max="100" value="100"></label></div>
   <nav class="controls">
-    <button id="gMute" class="ctl" aria-label="Микрофон"><b>🎙</b><span>Микр.</span></button>
-    <button id="gSpeaker" class="ctl" aria-label="Громкая связь"><b>🔊</b><span>Динам.</span></button>
-    <button id="gChatBtn" class="ctl"><b>💬</b><span>Чат</span><i id="gBadge" class="badge hidden"></i></button>
-    <button id="gShare" class="ctl"><b>📱</b><span>Экран</span></button>
-    <button id="gCam" class="ctl"><b>📷</b><span>Камера</span></button>
-    <button id="gDeafen" class="ctl"><b>🎧</b><span>Звук</span></button>
-    <button id="gLeave" class="ctl hang"><b>✆</b><span>Выйти</span></button>
+    <button id="gMute" class="ctl" aria-label="Микрофон"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg></b><span>Микр.</span></button>
+    <button id="gChatBtn" class="ctl"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11a9 9 0 0 1-12 8.5L3 21l1.5-5A9 9 0 1 1 21 11zM8 10h8m-8 4h5"/></svg></b><span>Чат</span><i id="gBadge" class="badge hidden"></i></button>
+    <button id="gShare" class="ctl"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18q1 0 1 1v11q0 1-1 1H3q-1 0-1-1V5q0-1 1-1M12 17v4M7 21h10M12 14V7m-3 3 3-3 3 3"/></svg></b><span>Экран</span></button>
+    <button id="gCam" class="ctl"><b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h11q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2z M16 10l6-4v12l-6-4"/></svg></b><span>Камера</span></button>
+    <details class="pilot-tools"><summary><b aria-hidden="true">♪</b><span>Звук</span></summary>
+      <div class="pilot-pop">
+        <button id="gSpeaker" class="ctl" aria-label="Громкая связь"><b>🔊</b><span>Динам.</span></button><button id="gDeafen" class="ctl"><b>🎧</b><span>Звук</span></button>
+        <button id="gSoundpad" type="button" class="btn small-btn">Саундпад</button>
+        <div id="gScreenVolRow" class="vols hidden"><label>Звук экранов <input id="gScreenVol" type="range" min="0" max="100" value="100"></label></div>
+      </div>
+    </details>
+    <button id="gLeave" class="ctl hang"><b><svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17q-2 0-2-2v-2C3 6 21 6 23 13v2q0 2-2 2l-4-1q-1 0-1-2v-2q-4-1-8 0v2q0 2-1 2Z"/></svg></b><span>Выйти</span></button>
   </nav>
 </section>
 
+<dialog id="gVolume" class="incoming-file">
+  <div class="group-chat-head"><b id="gVolumeName"></b><button id="gVolumeClose" type="button" class="icon-btn" aria-label="Закрыть">×</button></div>
+  <label>Голос <output for="gVoiceLevel"></output><input id="gVoiceLevel" type="range" min="0" max="200" value="100"></label>
+  <label>Звук экрана <output for="gScreenLevel"></output><input id="gScreenLevel" type="range" min="0" max="200" value="100"></label>
+</dialog>
 <section id="dm" class="screen">
   <header class="top">
     <button id="btnDmBack" class="icon-btn" aria-label="Назад">←</button>
@@ -362,6 +398,7 @@
       </div>
       <label class="field"><span>Громкость</span><input id="optRingVol" type="range" min="0" max="100" step="5"></label>
       <label class="switch"><input id="optRingMute" type="checkbox"><span>Без мелодии (только окно и вибрация)</span></label>
+      <label class="switch"><input id="optConfirmDownloads" type="checkbox"><span>Спрашивать перед получением файлов и звуков</span></label>
       <label class="switch"><input id="optSounds" type="checkbox"><span>Звуки входа/выхода и сообщений</span></label>
       <p class="muted small">Своя мелодия звучит, когда приложение открыто; в фоне Android играет мелодию уведомления.</p>
       <div class="card-head">Микрофон</div>
@@ -384,7 +421,8 @@
       
       <label class="field"><span>Режим демонстрации</span>
         <select id="optShareFps">
-          <option value="60">Плавный — до 60 кадров/с</option>
+          <option value="hd60">До 1080p · 60 кадров/с</option>
+          <option value="60">До 720p · 60 кадров/с</option>
           <option value="30">Обычный — 30 кадров/с</option>
           <option value="15">Чёткий текст — 15 кадров/с</option>
         </select></label>
@@ -491,22 +529,27 @@
   </div>
 </div>
 
-<div id="groupManualReply" class="modal hidden"><div class="modal-box fc-box"><h3>Ответ на приглашение в группу</h3><p>Отправь ответ позвавшему. После применения ответа вы соединитесь.</p><textarea id="groupManualReplyCode" readonly></textarea><button id="groupManualReplyCopy" type="button" class="btn primary">Скопировать ответ</button><button id="groupManualReplyClose" type="button" class="btn">Закрыть</button></div></div>
+<div id="groupManualReply" class="modal hidden"><div class="modal-box fc-box"><h3>Ответ на приглашение в группу</h3><p>Отправь ответ позвавшему. После применения ответа вы соединитесь.</p><details><summary>Показать текстовый код</summary><textarea id="groupManualReplyCode" readonly></textarea></details><button id="groupManualReplyCopy" type="button" class="btn primary">Скопировать ответ</button><button id="groupManualReplyClose" type="button" class="btn">Закрыть</button></div></div>
+      <button class="btn small-btn" type="button" data-invite-source="groupManualReplyCode">Отправить файлом .alo</button>
 <!-- групповой звонок: позвать друзей, входящее приглашение -->
 <div id="gPick" class="modal hidden">
   <div class="modal-box fc-box">
-    <h3>Позвать в групповой звонок</h3>
+    <h3 id="gPickTitle">Групповой звонок</h3>
+    <input id="gPickSearch" type="search" placeholder="Поиск друзей" aria-label="Поиск друзей" autocomplete="off">
     <details class="adv"><summary>Приглашение по коду</summary>
-      <p class="muted small">Можно соединиться без добавления в друзья. Код действует 5 минут.</p>
+      <p class="muted small">Можно соединиться без добавления в друзья. Код действует 15 минут.</p>
       <button id="frGroupManualCreate" type="button" class="btn">Создать приглашение</button>
-      <textarea id="frGroupManualOffer" readonly placeholder="Приглашение в группу"></textarea>
+      <details><summary>Показать текстовый код</summary><textarea id="frGroupManualOffer" readonly placeholder="Приглашение в группу"></textarea></details>
+      <button class="btn small-btn" type="button" data-invite-source="frGroupManualOffer">Отправить файлом .alo</button>
       <button id="frGroupManualCopy" type="button" class="btn" disabled>Скопировать приглашение</button>
       <textarea id="frGroupManualAnswer" placeholder="Вставь ответ участника"></textarea>
       <button id="frGroupManualApply" type="button" class="btn" disabled>Применить ответ</button>
       <p class="muted small">Тебя пригласили? Вставь приглашение ниже и отправь полученный ответ позвавшему.</p>
       <textarea id="groupManualInput" placeholder="ALOGI.…"></textarea>
       <button id="groupManualJoin" type="button" class="btn">Ответить на приглашение</button>
-      </details><div id="gPickList"></div>
+      </details>
+    <div class="gpick-list"><div id="gPickList"></div><p id="gPickEmpty" class="muted small"></p><p id="gPickSaved" class="muted small"></p></div>
+    <button id="directGroupInviteCopy" type="button" class="btn primary">Отправить приглашение в группу</button>
     <p id="gPickNote" class="muted small"></p>
     <div class="row">
       <button id="gPickClose" class="btn">Отмена</button>
@@ -612,7 +655,7 @@
 </dialog>
 <div id="clipModal" class="modal hidden">
   <div class="modal-box clip-box">
-    <video id="clipVideo" controls playsinline></video>
+    <video id="clipVideo" controls playsinline preload="metadata"></video>
     <div><button id="clipPrev" class="btn">◀ Кадр</button>
       <button id="clipNext" class="btn">Кадр ▶</button>
       <button id="clipWatch" class="btn primary" disabled>Смотреть вместе</button></div>
@@ -670,6 +713,7 @@
 <script src="ai-web.js"></script>
 <script src="webm-duration.js"></script>
 <script src="youtube.js"></script>
+<script src="screen-performance.js"></script>
 <script src="screen-clock.js"></script>
 <script src="screen-pacer.js"></script>
 <script src="account-data.js"></script>
@@ -684,5 +728,31 @@
 <script src="app.js"></script>
 <script src="account-ui.js"></script>
 <script src="pilot.js"></script>
+<dialog id="directInvitePrompt">
+  <p id="directInviteStatus" aria-live="polite"></p>
+  <button type="button" class="btn primary" id="directInviteAccept">Присоединиться</button>
+  <form method="dialog" style="display:inline"><button class="btn">Закрыть</button></form>
+</dialog>
+<script src="direct-invite.js"></script>
+<script src="direct-invite-ui.js"></script>
+<script src="contact-phone.js"></script>
+<dialog class="incoming-file contact-dialog" id="inviteFilePrompt"><p id="inviteFileWho"></p>
+  <button id="inviteFileAccept" class="btn primary">Ответить на звонок</button>
+  <button id="inviteFileDecline" class="btn">Отклонить</button>
+</dialog>
+<dialog class="incoming-file contact-dialog" id="findMePrompt"><p id="findMeText"></p>
+  <button id="findMeDuo" class="btn primary">Личный звонок</button>
+  <button id="findMeGroup" class="btn">Групповой звонок</button>
+  <form method="dialog" style="display:inline"><button class="btn">Закрыть</button></form>
+</dialog>
+<script src="find-me-file.js"></script>
+<script src="find-me-ui.js"></script>
+<dialog class="incoming-file contact-dialog" id="contactPrompt"><p id="contactText" aria-live="polite"></p>
+  <button id="contactPrimary" type="button" class="btn primary"></button>
+  <button id="contactGroup" type="button" class="btn">Групповой звонок</button>
+  <button id="contactClose" type="button" class="btn">Закрыть</button>
+</dialog>
+<script src="permanent-contact.js"></script>
+<script src="invite-file.js"></script>
 </body>
 </html>

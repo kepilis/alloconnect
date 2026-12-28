@@ -90,6 +90,11 @@ textarea.code { font: 12px/1.35 ui-monospace, "Roboto Mono", monospace; word-bre
 .fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fname small { display: block; color: var(--muted); font-size: 12px; }
 .friend.online .fname small { color: var(--ok); }
+.friend-devices { font-size: 11px; font-weight: 400; white-space: normal; }
+.friend-devices summary { cursor: pointer; color: var(--muted); }
+.friend .fname .friend-devices small { display: block; font-size: 11px; }
+.friend .fname .friend-devices small.device-offline { color: var(--muted); }
+.friend .fname .friend-devices small.device-online { color: var(--ok); }
 .fdot { position: absolute; right: -1px; bottom: -1px; width: 12px; height: 12px; border-radius: 50%; background: #555a68; border: 2px solid var(--panel); }
 .friend.online .fdot { background: var(--ok); }
 .fchat { position: relative; padding: 8px 10px; }
@@ -520,3 +525,59 @@ body.keyboard-open :is(#call, #group) > .controls { display: none; }
 #btnCloseSettings { margin-left: auto; }
 .top > .icon-btn { flex-shrink: 0; }
 .dm-call { color: var(--accent-2); background: var(--panel-2); }
+/* Shared avatar editor */
+.avatar-emotion-badge { position:absolute;left:50%;bottom:calc(100% + 8px);transform:translateX(-50%);font:24px/1.2 "Segoe UI Emoji",sans-serif;color:var(--text);pointer-events:none;z-index:3;filter:drop-shadow(0 2px 3px #0006); }
+.avatar-motion-editor { box-sizing:border-box;width:min(460px,94vw);max-height:90vh;overflow:hidden;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);color:var(--text);padding:20px;font:14px/1.45 "Segoe UI",system-ui,sans-serif; }
+.avatar-motion-editor[open] { display:flex;flex-direction:column; }
+.avatar-motion-editor .avatar-motion-body { overflow:auto;min-height:0;padding-right:6px; }
+.avatar-motion-editor .avatar-motion-footer { flex-shrink:0;padding-top:12px;border-top:1px solid var(--line);margin-bottom:0; }
+.avatar-motion-editor .avatar-motion-footer [data-action=test] { margin-left:auto; }
+.avatar-motion-editor::backdrop { background:#0008; }
+.avatar-motion-editor h2 { margin:0 0 10px;font-size:21px; }
+.avatar-motion-editor p { margin:10px 0; }
+.avatar-motion-editor canvas { display:block;width:min(256px,100%);height:auto;margin:12px auto;touch-action:none;cursor:crosshair; }
+.avatar-motion-editor label { display:block;margin:10px 0; }
+.avatar-motion-editor select { display:block;width:100%;margin-top:4px;background:var(--panel-2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px; }
+.avatar-motion-editor button { background:var(--panel-2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px 12px;min-height:40px;font:inherit;cursor:pointer; }
+.avatar-motion-editor button:disabled { opacity:.5;cursor:default; }
+.avatar-motion-editor button[data-action=save] { background:var(--accent);color:#fff; }
+.avatar-motion-editor .avatar-motion-buttons { display:flex;gap:8px;flex-wrap:wrap;margin:12px 0; }
+.avatar-motion-editor .avatar-motion-note { font-size:12px;color:var(--muted); }
+.avatar-motion-editor .mouth-status { min-height:40px; }
+.avatar-breathing-control > span { display:flex;align-items:center;justify-content:space-between;gap:12px; }
+.avatar-breathing-control output { font-variant-numeric:tabular-nums; }
+.avatar-motion-editor .avatar-breathing-control input { display:block;width:100%;margin:8px 0 0;accent-color:var(--accent); }
+.call-avatar-custom.call-avatar-breathing label { display:block; }
+.call-avatar-breathing small { display:block;margin-top:7px; }
+.avatar-motion-editor { max-height:calc(var(--app-height,100dvh) - 24px);width:min(460px,calc(100vw - 20px));padding:16px; }
+.avatar { position:relative; }
+.avatar.has-img .avatar-emotion-badge { display:block; }
+#gGrid .avatar-emotion-badge { bottom:auto;top:0;transform:translate(-50%,-30%); }
+.avatar-motion-editor:not([open]),.participant-sheet:not([open]) { display:none !important; }
+.avatar-motion-editor .avatar-motion-footer { display:grid;grid-template-columns:1fr 1fr;gap:8px; }
+.avatar-motion-editor .avatar-motion-footer [data-action=test] { margin-left:0; }
+.avatar-motion-editor button,.avatar-motion-editor select { min-height:44px; }
+.avatar-motion-editor input[type=range] { min-height:36px; }
+.avatar-motion-editor .avatar-motion-body { overscroll-behavior:contain; }
+#participantActions.participant-sheet { position:fixed;inset:auto 0 0;margin:0 auto;width:min(520px,100%);max-height:calc(var(--app-height,100dvh) - 16px);overflow:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:20px 20px 0 0;background:var(--panel);color:var(--text);padding:16px 16px calc(16px + var(--safe-b));font:inherit; }
+.participant-sheet::backdrop { background:#0009; }
+.participant-sheet header { position:sticky;top:-16px;z-index:1;background:var(--panel);display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px; }
+.participant-sheet header button { min-width:44px;min-height:44px; }
+.participant-sheet h2 { margin:0;font-size:19px;overflow-wrap:anywhere; }
+.participant-actions { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px; }
+.participant-actions > .btn:not(.participant-emotion) { grid-column:1/-1; }
+.participant-sheet .btn { min-height:44px;text-align:left; }
+.participant-sheet > label { display:block;margin-top:18px; }
+.participant-sheet label > span { display:flex;justify-content:space-between;gap:12px; }
+.participant-sheet input[type=range] { display:block;width:100%;min-height:44px;accent-color:var(--accent); }
+.participant-sheet small { display:block;color:var(--muted); }
+.participant-sizes { display:flex;flex-wrap:wrap;gap:6px; }
+#people { container-type:size; }
+#people .avatar { --motion-size:min(calc(120px * var(--call-avatar-scale,1)),55cqw,35cqh);width:var(--motion-size);height:var(--motion-size);font-size:calc(var(--motion-size) * .36); }
+#people .me .avatar { --motion-size:min(calc(42px * var(--call-avatar-scale,1)),25cqw,22cqh); }
+#gGrid .gtile { container-type:size; }
+#gGrid .gtile .avatar { width:min(calc(64px * var(--call-avatar-scale,1)),75cqw,70cqh);height:min(calc(64px * var(--call-avatar-scale,1)),75cqw,70cqh); }
+#people .avatar,#gGrid .avatar { cursor:pointer; }
+#people .avatar:focus-visible,#gGrid .avatar:focus-visible { outline:2px solid var(--accent);outline-offset:4px; }
+.placer-bg-mode { min-width:0;max-width:100%;flex:1 1 180px; }
+#nickSaveState { color:var(--muted);font-size:12px;line-height:1.4; }

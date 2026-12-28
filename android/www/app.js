@@ -7,7 +7,7 @@
    те же сообщения в канале друзей (call/answer/decline/busy/cancel/dm/rtc-restart).
    ========================================================= */
 const $ = (id) => document.getElementById(id);
-const VERSION = '0.16.21';
+const VERSION = '0.16.24';
 
 /* ---------- Лог (без IP, переписки и кодов) ---------- */
 function L(tag, data) { alo.log(String(tag).slice(0, 20), typeof data === 'string' ? data : JSON.stringify(data)); }
@@ -19,6 +19,7 @@ window.addEventListener('error', (e) => L('error', `${e.message} @ ${e.filename}
 window.addEventListener('unhandledrejection', (e) => L('error', 'unhandled: ' + (e.reason?.stack || e.reason)));
 
 const HOST_CONNECT_TIMEOUT = 25000;
+const MANUAL_INVITE_TIMEOUT = 15 * 60_000;
 const GUEST_CONNECT_TIMEOUT = 120000;
 
 /* ---------- Настройки ---------- */
@@ -29,7 +30,7 @@ const store = {
 };
 const DEFAULTS = {
   noStun: false, stunAlt: false, stunCustom: '', relayUrl: '', turnUrl: '', turnUser: '', turnPass: '', relay: false,
-  minKbps: 2500, sounds: true, ringVol: 80, shareFps: 30, shareCodec: 'compatible', shareAudio: true,
+  minKbps: 2500, sounds: true, ringVol: 80, shareFps: 60, shareCodec: 'compatible', shareAudio: true,
   screenVol: 100, spVolOut: 100, spMonitor: true, spVolMon: 60, spWhenMuted: true, ptt: false,
   clip: true, clipSeconds: 30, updAuto: true, speakerStart: false,
   rnn: true, noise: true, echo: true, agc: true, ringMute: false, // как у ПК: шумодав RNNoise, встроенные фильтры, без мелодии
@@ -351,8 +352,28 @@ async function acquireMic() {
   } catch (e) {
     console.warn('mic', e?.name || e);
     toast('Нет доступа к микрофону — друг тебя не услышит. Разреши микрофон в настройках телефона.');
-    return audio().createMediaStreamDestination().stream; // тишина, чтобы звонок работал
+    const silent = audio().createMediaStreamDestination().stream;
+    silent.micUnavailable = true;
+    return silent;
   }
+}
+function micIssue() {
+  const track = S.mic?.getAudioTracks()[0];
+  return !!S.mic && (S.mic.micUnavailable || !track || track.readyState === 'ended');
+}
+function monitorMic(stream) {
+  stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+    if (S.mic === stream) refreshMicState();
+  }, { once: true });
+  refreshMicState();
+}
+function refreshMicState() {
+  const lost = micIssue();
+  for (const id of ['callMicIssue', 'groupMicIssue']) $(id).classList.toggle('hidden', !lost);
+  if (!S.inCall && !G.active) return;
+  const state = { t: 'state', muted: S.muted || !!lost, deaf: S.deafened };
+  if (G.active) { grpSendAll(state); grpRender(); }
+  else { updateMyControls(); send(state); }
 }
 // рация (как у ПК 1.12): микрофон открыт, только пока держишь кнопку микрофона
 const pttOn = () => !!settings().ptt;
@@ -366,6 +387,7 @@ function setPttDown(down) {
   S.pttDown = down;
   applyMicEnabled();
   updateMyControls();
+  if (G.active) grpUpdateControls();
   if (down) { try { navigator.vibrate?.(12); } catch { /* */ } }
 }
 /* ---------- Шумодав RNNoise (как у ПК 1.x): микрофон → нейросеть → постоянная дорожка в звонок ----------
@@ -420,13 +442,26 @@ async function resendMic() {
 }
 // фильтры поменялись — взять микрофон заново (в звонке — без разрыва)
 async function restartMic() {
-  if (!S.mic) return;
-  const fresh = await acquireMic();
-  await attachMicChain(fresh);
   const old = S.mic;
-  S.mic = fresh;
-  applyMicEnabled();
-  await resendMic();
+  if (!old || S.micRestart) return;
+  S.micRestart = true;
+  try {
+    if (micIssue()) await alo.requestMic();
+    if (S.mic !== old) return;
+    const fresh = await acquireMic();
+    if (old !== S.mic || fresh.micUnavailable) {
+      fresh.getTracks().forEach(t => t.stop());
+      return;
+    }
+    await attachMicChain(fresh).catch(() => {});
+    if (S.mic !== old) { fresh.getTracks().forEach(t => t.stop()); return; }
+    S.mic = fresh;
+    monitorMic(fresh);
+    applyMicEnabled();
+    await resendMic();
+    if (S.mic !== fresh) { old.getTracks().forEach(t => t.stop()); return; }
+    if (G.active) grpStartMyMeter();
+  } finally { S.micRestart = false; }
   if (spNodes) spNodesGet();
   old.getTracks().forEach((t) => t.stop());
   if (S.inCall) {
@@ -445,6 +480,8 @@ function releaseMic() {
   S.stopMyMeter?.(); S.stopMyMeter = null;
   S.mic?.getTracks().forEach((t) => t.stop());
   S.mic = null;
+  S.pttDown = false;
+  refreshMicState();
 }
 function makeMeter(stream, onLevel) {
   const c = audio();
@@ -507,7 +544,7 @@ async function startInvite() {
   if (S.callSetup !== setup) return;
   $('offerOut').value = '';
   $('answerIn').value = '';
-  for (const id of ['btnCopyOffer', 'btnShareOffer', 'btnApplyAnswer']) $(id).disabled = true;
+  for (const id of ['directInviteCopy', 'btnCopyOffer', 'btnShareOffer', 'btnApplyAnswer']) $(id).disabled = true;
   setInfo('hostInfo', 'Готовлю приглашение…');
   try {
     const ready = await prepare(setup);
@@ -535,15 +572,16 @@ async function startInvite() {
     const code = await packCode('I', sdp, S.nick);
     if (S.callSetup !== setup || S.pc !== pc) return;
     $('offerOut').value = code;
+    if (!S.friendCall) armConnectTimer(MANUAL_INVITE_TIMEOUT);
     ownCodes.add(code);
-    for (const id of ['btnCopyOffer', 'btnShareOffer', 'btnApplyAnswer']) $(id).disabled = false;
+    for (const id of ['directInviteCopy', 'btnCopyOffer', 'btnShareOffer', 'btnApplyAnswer']) $(id).disabled = false;
     updateService();
     if (S.friendCall) sendFriendInvite(code);
-    else autoCopy(code, $('btnCopyOffer'));
+
     const c = countCandidates(sdp);
     L('invite', { role: 'host', codeLen: code.length, candidates: c, stun: res.list, gatherMs: res.r.ms });
     setInfo('hostInfo', (c.srflx || c.relay
-      ? 'Приглашение скопировано. Нажми «Отправить…» и выбери друга в мессенджере. Когда он пришлёт ответ — скопируй его и вернись сюда.'
+      ? 'Отправь приглашение другу. Ждём ответ до 15 минут.'
       : 'Внешний адрес не определился (STUN недоступен) — сработает только через Tailscale или локальную сеть.') + stunNote(res.list));
   } catch (e) {
     if (S.callSetup !== setup) return;
@@ -582,7 +620,7 @@ async function applyAnswer(text) {
 }
 
 /* ---------- Тебя пригласили ---------- */
-async function makeAnswer(text) {
+async function makeAnswer(text, deliverDirect) {
   if (S.busy) return;
   const setup = {}; S.callSetup = setup;
   setErr('');
@@ -621,15 +659,21 @@ async function makeAnswer(text) {
     L('invite', { role: 'guest', codeLen: ans.length, ownCandidates: countCandidates(pc.localDescription.sdp), friendCandidates: countCandidates(code.sdp), stun: res.list, gatherMs: res.r.ms });
     if (S.friendCall) {
       const fc = S.friendCall;
-      const r = await alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'answer', code: ans }) });
+      const r = await sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'answer', code: ans }) });
       if (S.callSetup !== setup || S.pc !== pc || S.friendCall !== fc) return;
       if (!r.ok) { endFriendCall(`Не удалось ответить ${fc.nick}: ${r.error || 'нет связи'}`); return; }
+    } else if (typeof deliverDirect === 'function') {
+      setInfo('guestInfo', 'Передаём ответ автоматически…');
+      const delivered = await deliverDirect(ans, () => S.callSetup === setup && S.pc === pc);
+      if (S.callSetup !== setup || S.pc !== pc) return;
+      if (!delivered) $('guestAnswerBlock').classList.remove('hidden');
+      setInfo('guestInfo', delivered ? 'Соединяемся…' : 'Автоматический ответ не доставлен. Отправь код ответа в чат.');
     } else {
       $('guestAnswerBlock').classList.remove('hidden');
       autoCopy(ans, $('btnCopyAnswer'));
-      setInfo('guestInfo', `Ответ скопирован — нажми «Отправить…» и перешли его ${S.friendNick}. Ждём, когда он его применит…` + stunNote(res.list));
+      setInfo('guestInfo', 'Отправь другу ответ и оставь приложение открытым. На обмен есть 15 минут.' + stunNote(res.list));
     }
-    armConnectTimer(GUEST_CONNECT_TIMEOUT);
+    armConnectTimer(S.friendCall ? GUEST_CONNECT_TIMEOUT : MANUAL_INVITE_TIMEOUT);
   } catch (e) {
     if (S.callSetup !== setup) return;
     console.error(e);
@@ -680,7 +724,7 @@ function onPcState(state) {
 function onConnected() {
   clearTimeout(S.connectTimer);
   S.connected = true;
-  send({ t: 'hello', nick: S.nick, muted: S.muted, deaf: S.deafened });
+  send({ t: 'hello', nick: S.nick, muted: S.muted || !!micIssue(), deaf: S.deafened });
   capsReady.then((c) => send({ t: 'caps', dec: SCREEN_COMPAT.codec==='VP8'&&!SCREEN_COMPAT.perSender?{H264:'no',H265:'no',AV1:'no',VP9:'no',VP8:'sw'}:c.dec, enc: c.enc, cam: 1 })); // cam: 1 — умею вебкамеру (как ПК 1.18)
   enterCall();
   attachRemoteVoice(new MediaStream([S.tx.mic.receiver.track]));
@@ -715,6 +759,7 @@ function onData(d) {
       break;
     case 'state':
       setFriendBadges(d.muted, d.deaf);
+      if(S.connected&&S.peerIdent&&typeof d.avatarEmotion==='string')window.talkingAvatar?.emotion($('friendCard'),d.avatarEmotion);
       break;
     case 'ident':
       onPeerIdent(d);
@@ -723,6 +768,7 @@ function onData(d) {
       onPeerIdentProof(d);
       break;
     case 'friend-added':
+      if(S.peerIdent)S.peerIdent.addedMe=true;
       toast(`${S.friendNick} добавил тебя в друзья`);
       if (S.peerIdent && !isFriend(S.peerIdent.id)) $('btnAddFriend').textContent = '➕ Добавить в ответ';
       break;
@@ -738,8 +784,8 @@ function onData(d) {
       chatMsg(S.callConv, S.friendNick, text, false, d.ts, null, { mid, re });
       record(S.callConv, { mid, ts: Number(d.ts) || Date.now(), who: 'peer', nick: S.friendNick, type: 'text', text, re: re || undefined });
       noteUnseen(S.callConv, mid);
-      sound('msg');
-      if (!S.chatOpen) { bumpUnread(); toast(`💬 ${S.friendNick}: ${text.slice(0, 60)}`); }
+      if(myPresence!=='dnd')sound('msg');
+      if (!S.chatOpen) { bumpUnread();if(myPresence!=='dnd')toast(`💬 ${S.friendNick}: ${text.slice(0, 60)}`); }
       break;
     }
     case 'read': onReadMids(S.callConv, d.mids); break;
@@ -774,23 +820,23 @@ function onData(d) {
       if (S.callConv) applyOp(S.callConv, d, 'peer');
       break;
     case 'svid-play':
-      if(d.fid==null||d.fid===svidOut?.fid)startVideoEcho();
+      if(svidOut && !svidOut.target.peer && (d.fid==null||d.fid===svidOut.fid))startVideoEcho();
       break;
     case 'svid-stop':
-      if(Number.isInteger(d.fid)&&d.fid===svidOut?.fid) stopScreenVideo();
+      if(svidOut && !svidOut.target.peer && d.fid===svidOut.fid) stopScreenVideo();
       break;
     case 'svid-cancel':
       if(Number.isInteger(d.fid)&&SH)cancelShareVideo(d.fid);
       break;
     case 'svid-no':
-      onVideoRefused(String(d.why || ''));
+      if(svidOut && !svidOut.target.peer)onVideoRefused(String(d.why || ''));
       break;
     case 'ctl-req':
       // ПК просит управление телефоном — этого нет (Android не пускает чужой ввод без спецвозможностей)
       send({ t: 'ctl-deny', why: 'с телефона управление недоступно' });
       break;
     case 'perm': // что друг разрешил поверх своего экрана
-      S.friendPerm = { draw: d.draw !== false, react: !!d.react, ctl: d.ctl !== false, vid: d.vid === 1, mediaLong: d.mediaLong === 1, ops: d.ops === 1 };
+      S.friendPerm = { drawKeep: d.drawKeep === 1, draw: d.draw !== false, react: !!d.react, ctl: d.ctl !== false, vid: d.vid === 1, mediaLong: d.mediaLong === 1, mediaMax: Number.isSafeInteger(d.mediaMax) && d.mediaMax > 0 ? Math.min(d.mediaMax, 512 * 1048576) : 0, ops: d.ops === 1 };
       if (!S.friendPerm.draw && (tools.mode === 'draw' || tools.mode === 'ptr')) tools.mode = null;
       updateToolbar();
       break;
@@ -833,6 +879,9 @@ function attachRemoteVoice(stream) {
 
 // delay — дать последнему сообщению («bye») уйти; состояние звонка очищается сразу
 function closePc(delay = 0) {
+  cancelPlacement();
+  window.mobileAvatar?.close();
+  window.talkingAvatar?.reset($('meCard'));window.talkingAvatar?.reset($('friendCard'));
   watchTogether.reset();
   stopShare(true);
   const { pc, dc, fdc, fileChan: chan } = S;
@@ -871,7 +920,7 @@ function friendGone(reason, cause = 'network') {
     $('waitText').textContent = `${nick} больше не в звонке — ждём, может вернуться`;
     sysMsg(`${reason}. Ждём — ${nick} может вернуться, или позвони снова.`);
     setStatus('waiting', `Ждём ${nick}…`);
-    alo.friendsSend({ id, msg: { t: 'call-wait' } }); // у него в лобби появится «Вернуться»
+    sendFriendPacket({ id, msg: { t: 'call-wait' } }); // у него в лобби появится «Вернуться»
   } else {
     $('waitText').textContent = `${nick} больше не в звонке. Вернуться в этот звонок нельзя — вы не в друзьях`;
     sysMsg(`${reason}. Вернуться в этот звонок нельзя — вы не в друзьях. После звонка добавьте друг друга, чтобы созваниваться в один клик.`);
@@ -1008,6 +1057,15 @@ function clipAudioMix(tracks) {
 
 function clipTarget() {
   if (!settings().clip || !window.ClipRecorder || !window.ClipRecorder.supported()) return null;
+  if (G.active) {
+    const peer = grpViewPeer(G.focus);
+    const video = peer?.connected && peer.sharing && peer.vstream?.getVideoTracks()[0];
+    const player = G.tiles.get(G.focus)?.querySelector('video');
+    if (!player || !video || video.readyState === 'ended' || G.chatOpen) return null;
+    const voices = [...G.members.keys()].map(grpViewPeer).filter(p => p?.connected)
+      .map(p => p.aud.voice?.el.srcObject?.getAudioTracks()[0]);
+    return { key: 'group', player, video, audio: [peer.aud.screen?.el.srcObject?.getAudioTracks()[0], ...voices, micSendTrack()] };
+  }
   if (!$('remoteScreenWrap').classList.contains('hidden') && S.tx?.video?.receiver?.track) {
     return { key: 'remote', video: S.tx.video.receiver.track, audio: [S.tx.saudio?.receiver?.track, S.tx.mic?.receiver?.track, micSendTrack()] };
   }
@@ -1019,7 +1077,12 @@ async function refreshClip() {
   // Android receiver tracks can omit width/height from getSettings(). Wait for
   // the first decoded frame and use the player's real dimensions instead of
   // allocating a 720p recorder for an incoming 360p/180p stream.
-  if (t && ($('remoteScreen').readyState < 2 || !$('remoteScreen').videoWidth || !$('remoteScreen').videoHeight)) { updateClipBtns(); return; }
+  const player = t?.player || $('remoteScreen');
+  if (t && (player.readyState < 2 || !player.videoWidth || !player.videoHeight)) {
+    if (S.clipKey !== t.key + ':' + t.video?.id) stopClip();
+    updateClipBtns();
+    return;
+  }
   const key = t ? t.key + ':' + (t.video?.id || '') : null;
   if (key === S.clipKey) return;
   stopClip();
@@ -1030,7 +1093,7 @@ async function refreshClip() {
   S.clipMix = mix;
   const rec = new window.ClipRecorder(Math.max(5, Math.min(120, Number(settings().clipSeconds) || 30)));
   S.clip = rec;
-  const ok = await rec.start(t.video, mix.track, { width: $('remoteScreen').videoWidth, height: $('remoteScreen').videoHeight });
+  const ok = await rec.start(t.video, mix.track, { width: player.videoWidth, height: player.videoHeight });
   if (S.clip !== rec) { rec.stop(); return; }
   if (!ok) { const st = t.video.getSettings?.() || {}; L('clip', { startFailed: rec.err, size: `${st.width}x${st.height}` }); stopClip(); }
   else L('clip', { started: t.key, seconds: rec.seconds });
@@ -1046,6 +1109,8 @@ function stopClip() {
   updateClipBtns();
 }
 function updateClipBtns() {
+  $('gReplay').classList.toggle('hidden', !settings().clip);
+  $('gReplay').disabled = !G.active || !S.clip?.running;
   $('toolClip').classList.toggle('hidden', !settings().clip || $('remoteScreenWrap').classList.contains('hidden'));
   $('toolClip').disabled = !S.clip?.running;
   $('toolClip').title = S.clip?.running ? 'Повтор последних секунд' : 'Повтор недоступен на этом устройстве';
@@ -1061,6 +1126,7 @@ async function saveClip() {
   let blob = null;
   try { blob = await rec.save(); } catch (e) { L('clip', { saveFailed: e.message }); }
   S.clipSaving = false;
+  if (rec !== S.clip) return;
   if (!blob) { toast('Не удалось собрать повтор'); return; }
   const secs = Math.round(Math.min(rec.seconds, rec.secondsBuffered()));
   const name = `повтор-${new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }).replace(':', '-')}.mp4`;
@@ -1075,12 +1141,13 @@ function showClipPreview(file, secs, frames) {
   const url = URL.createObjectURL(file);
   S.clipUrl = url;
   S.clipFile = file;
-  watchTogether.preview(file, frames);
+  watchTogether.preview(file, frames, G.active);
   $('clipVideo').src = url;
   const noAudio = settings().clipAudio === true && !(window.AudioEncoder && window.MediaStreamTrackProcessor);
   $('clipInfo').textContent = `Последние ${secs} с · ${fmtSize(file.size)}` + (noAudio ? ' · без звука: WebView не поддерживает запись аудио' : '');
   $('clipModal').classList.remove('hidden');
-  $('clipSend').disabled = !S.connected;
+  $('clipSend').textContent = G.active ? 'Отправить в группу' : 'Отправить другу';
+  $('clipSend').disabled = G.active ? grpConnectedCount() < 2 : !S.connected;
 }
 function closeClipPreview() {
   for (const id of ['clipWatch', 'clipPrev', 'clipNext']) $(id).onclick = null;
@@ -1104,8 +1171,12 @@ const SHARE_Q = {
   30: { fps: 30, maxSide: 1280, kbps: 4000, srcKbps: 8000, hint: 'motion', name: '30 кадров' },
   15: { fps: 15, maxSide: 1280, kbps: 1500, srcKbps: 4000, hint: 'detail', name: '15 кадров · текстовый' },
 };
-const shareQ = () => SHARE_Q[settings().shareFps] || SHARE_Q[60];
-let SH = null;
+const shareQ = () => {
+  const o = settings();
+  if (o.shareFps === 60 && o.shareHD) return { ...SHARE_Q[60], maxSide: 1920, kbps: 8000, srcKbps: 16000, name: '1080p · 60 кадров' };
+  return SHARE_Q[o.shareFps] || SHARE_Q[60];
+};
+let SH = null, shareStarting = false;
 
 // дорожка, в которую кладём кадры. MediaStreamTrackGenerator не зависит от отрисовки страницы — работает и в фоне,
 // когда приложение свёрнуто (а показывают как раз другое приложение); холст — запасной путь
@@ -1184,10 +1255,22 @@ function keepAlive(sh) {
   try { sh.sink.put(new VideoFrame(sh.snap, { timestamp: frameTs(sh) })); } catch { /* */ }
 }
 
+// Wait for the decoder to drain before asking Android for a large sync frame.
+// A burst of late keyframes must not generate another request per dropped frame.
+function recoverScreenKey(sh, dec) {
+  if (SH !== sh || sh.dec !== dec || dec.state !== 'configured' || !sh.recoveringKey || dec.decodeQueueSize > 2) return;
+  const now = performance.now();
+  if (now - sh.lastKeyRequest < 300) return;
+  sh.lastKeyRequest = now;
+  alo.screenKey();
+}
+
 function configureDecoder(sh, fmt) {
   try { if (sh.dec && sh.dec.state !== 'closed') sh.dec.close(); } catch { /* */ }
   sh.fmt = fmt;
   sh.needKey = true;
+  sh.recoveringKey = false;
+  sh.lastKeyRequest = -Infinity;
   sh.decAt = Date.now();
   const preferSoftware = SCREEN_COMPAT.codec === 'VP8' && !sh.hardwareDecodeFallback;
   const dec = new VideoDecoder({
@@ -1198,10 +1281,11 @@ function configureDecoder(sh, fmt) {
       L('share', { decoderError: String(e?.message || e).slice(0, 200) });
       if (preferSoftware) sh.hardwareDecodeFallback = true;
       // пересоздаём и просим у телефона ключевой кадр
-      if (SH === sh && sh.dec === dec) setTimeout(() => { if (SH === sh) { configureDecoder(sh, sh.fmt); alo.screenKey(); } }, 300);
+      if (SH === sh && sh.dec === dec) setTimeout(() => { if (SH === sh && sh.dec === dec) { configureDecoder(sh, sh.fmt); alo.screenKey(); } }, 300);
     },
   });
   sh.dec = dec;
+  dec.ondequeue = () => { if (sh.recoveringKey) recoverScreenKey(sh, dec); };
   const config = { codec: fmt.codec, codedWidth: fmt.w, codedHeight: fmt.h, optimizeForLatency: true,
     hardwareAcceleration: preferSoftware ? 'prefer-software' : 'no-preference' };
   try { dec.configure(config); } catch (e) {
@@ -1223,11 +1307,26 @@ function onScreenMsg(sh, type, flags, ts, data) {
     sh.lastIn = Date.now();
     sh.inFrames++;
     const key = (flags & 1) === 1;
-    if (sh.needKey && !key) { sh.skipped++; return; }
-    // не успеваем — ждём ключевой (дальше ссылаться не на что: начинать можно только с него)
-    if (dec.decodeQueueSize > (sh.dbg.q || 8)) { sh.needKey = true; sh.queueDrops++; sh.skipped++; alo.screenKey(); return; }
-    sh.needKey = false;
-    try { dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data })); } catch (e) { sh.needKey = true; L('share', { decodeError: e.message }); }
+    if (sh.needKey && !key) {
+      sh.skipped++;
+      if (sh.recoveringKey) recoverScreenKey(sh, dec);
+      return;
+    }
+    const limit = sh.recoveringKey ? 2 : sh.dbg.q || 8;
+    if (dec.decodeQueueSize > limit) {
+      sh.needKey = sh.recoveringKey = true;
+      sh.queueDrops++;
+      sh.skipped++;
+      return;
+    }
+    try {
+      dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data }));
+      sh.needKey = sh.recoveringKey = false;
+    } catch (e) {
+      sh.needKey = sh.recoveringKey = true;
+      recoverScreenKey(sh, dec);
+      L('share', { decodeError: e.message });
+    }
   } else if (type === 4) { // JPEG (запасной путь): берём только последний
     sh.jpeg = { data, ts };
     if (!sh.jpegBusy) drainJpeg(sh);
@@ -1272,25 +1371,34 @@ async function startShareAudio(sh) {
 }
 
 async function startShare() {
-  if (SH || (!G.active && (!S.connected || !S.tx))) return;
-  const ownerPc = S.pc, ownerGroup = G.active ? G.gid : null;
-  const shareOwner = () => ownerGroup ? G.active && G.gid === ownerGroup : !G.active && S.pc === ownerPc && S.connected && !!S.tx;
+  if (shareStarting || SH || (!G.active && (!S.connected || !S.tx))) return;
+  const ownerPc = S.pc, ownerGroup = G.active ? G.epoch : null;
+  const shareOwner = () => ownerGroup ? G.active && G.epoch === ownerGroup : !G.active && S.pc === ownerPc && S.connected && !!S.tx;
   const q = { ...shareQ() };
   // Software VP8 should receive CPU-backed YUV frames; full-size GPU readbacks made the 60 FPS preset stall.
   if (SCREEN_COMPAT.codec === 'VP8' && q.fps > 30) q.maxSide = Math.min(q.maxSide, 960);
   const withAudio = settings().shareAudio !== false;
-  $('btnScreen').disabled = true;
+  shareStarting = true;
+  let captured = false;
+  $('btnScreen').disabled = $('gShare').disabled = true;
   try {
     // H.264 — если окно умеет его распаковывать; иначе телефон пришлёт JPEG
     let h264 = false;
     try { h264 = typeof VideoDecoder === 'function' && (await VideoDecoder.isConfigSupported({ codec: 'avc1.42e01f', codedWidth: 1280, codedHeight: 720 })).supported; } catch { /* */ }
-    const r = await alo.screenStart({ maxSide: q.maxSide, fps: q.fps, kbps: q.srcKbps, codec: h264 ? 'h264' : 'jpeg', audio: withAudio });
+    if (!shareOwner()) return;
+    const multipleViewers = G.active && [...G.peers.values()].filter(p => p.connected).length > 1;
+    const r = await alo.screenStart({ maxSide: q.maxSide, fps: q.fps, kbps: q.srcKbps,
+      codec: h264 ? 'h264' : 'jpeg', audio: withAudio, multipleViewers });
     if (!r.ok) {
       L('share', { start: false, error: r.error || 'нет' });
       if (r.error !== 'cancel') toast('Не удалось начать показ экрана' + (r.error ? ': ' + r.error : ''));
       return;
     }
     if (!shareOwner()) { alo.screenStop(); return; }
+    captured = true;
+    const requestedFps = q.fps;
+    if (r.fps > 0) q.fps = Math.min(q.fps, r.fps);
+    if (r.w > 0 && r.h > 0) q.maxSide = Math.min(q.maxSide, Math.max(r.w, r.h));
     const sink = await makeFrameSink(q.fps);
     if (!shareOwner()) { sink.stop(); alo.screenStop(); return; }
     sink.track.contentHint = q.hint; // motion — плавность, detail — чёткий текст
@@ -1306,30 +1414,43 @@ async function startShare() {
     if (withAudio && r.audio === 'on') {
       try { at = await startShareAudio(sh); } catch (e) { L('share', { audioError: e.message }); }
     }
-    if (SH !== sh) return;
+    const current = () => SH === sh && shareOwner();
+    if (!current()) return;
     if (G.active) await grpShareStart(sink.track, at, q);
     else {
-      await applyScreenCodec(S.tx.video.sender);
-      await S.tx.video.sender.replaceTrack(sink.track);
-      await S.tx.saudio.sender.replaceTrack(at);
-      await tuneVideoSender(S.tx.video.sender, q);
-      if (at) await tuneAudioSender(S.tx.saudio.sender, 128_000);
-      send({ t: 'screen-start', quality: `phone${q.fps}`, name: '' });
-      camTune(); // пока показываю экран — камера скромнее
+      const { video, saudio } = S.tx;
+      await applyScreenCodec(video.sender);
+      if (!current()) return;
+      await Promise.all([video.sender.replaceTrack(sink.track), saudio.sender.replaceTrack(at)]);
+      if (!current()) return;
+      await tuneVideoSender(video.sender, q);
+      if (at && current()) await tuneAudioSender(saudio.sender, 128_000);
+      if (!current()) return;
+      send({ t: 'screen-start', quality: 'phone' + q.fps, name: '' });
+      camTune();
     }
+    if (!current()) return;
     sh.stats = setInterval(() => shareStats(sh), 2000);
     ovlStart().catch(() => {});
     sh.keep = setInterval(() => keepAlive(sh), 500);
     L('share', { start: true, size: `${r.w}x${r.h}`, mode: r.mode, fps: r.fps, audio: at ? 'on' : (r.audio || 'off'), sink: sink.kind });
     $('shareBar').classList.remove('hidden');
-    $('shareMode').textContent = q.name + (at ? ' · со звуком' : '');
+    $('shareMode').textContent = (r.w && r.h ? r.w + '×' + r.h + ' · до ' + q.fps + ' FPS' : q.name) + (at ? ' · со звуком' : '');
     $('btnScreen').classList.add('on');
     $('btnScreen').querySelector('span').textContent = 'Стоп';
     sound('stream');
     sysMsg('Ты показываешь экран — сверни alloconnect и открой то, что хочешь показать');
     if (withAudio && !at) sysMsg(r.audio === 'old-android' ? 'Звук телефона передаётся с Android 10 — здесь только картинка' : 'Звук телефона захватить не удалось — идёт только картинка');
-    if (r.fps && r.fps < q.fps) sysMsg(`Телефон не тянет ${q.fps} кадров — показываю ${r.fps}`);
-  } finally { $('btnScreen').disabled = false; }
+    if (q.fps < requestedFps) sysMsg('Кодировщик телефона поддерживает до ' + q.fps + ' кадров/с при таком размере экрана');
+  } catch (error) {
+    if (SH) stopShare(true);
+    else if (captured) alo.screenStop();
+    if (shareOwner()) toast('Не удалось запустить демонстрацию. Повтори попытку.');
+    L('share', { startFailed: error.name });
+  } finally {
+    shareStarting = false;
+    $('btnScreen').disabled = $('gShare').disabled = false;
+  }
 }
 
 function stopShare(silent) {
@@ -1367,10 +1488,12 @@ async function tuneVideoSender(sender, q) {
   screenEncodingCodec(p);
   p.encodings[0].maxBitrate = q.kbps * 1000;
   // The source worker owns the FPS limit. Leave headroom here so timer/IPC jitter is not filtered twice.
-  p.encodings[0].maxFramerate = SH?.sink?.paced ? q.fps * 1.5 : q.fps;
+  const level = phoneQuality(q, SH?.sink?.paced, SH);
+  p.encodings[0].maxFramerate = level.fps;
+  p.encodings[0].scaleResolutionDownBy = Math.max(1, level.scale);
   p.encodings[0].active = true;
   // CPU VP8 may reduce resolution to preserve cadence; hardware encoders keep a stable size.
-  p.degradationPreference = SH?.dbg?.deg || (SCREEN_COMPAT.codec === 'VP8' ? 'maintain-framerate' : 'maintain-resolution');
+  p.degradationPreference = SH?.dbg?.deg || (q.fps > 30 || SCREEN_COMPAT.codec === 'VP8' ? 'maintain-framerate' : 'maintain-resolution');
   try { await sender.setParameters(p); } catch (e) { console.warn('video setParameters', e); }
 }
 
@@ -1384,11 +1507,12 @@ async function kickVideoSender(sender, sh) {
     p.encodings[0].active = false;
     await sender.setParameters(p);
     await new Promise((r) => setTimeout(r, 150));
+    if (SH !== sh || sender.track !== sh.sink.track) return;
     const p2 = sender.getParameters();
     p2.encodings[0].active = true;
     await sender.setParameters(p2);
   } catch (e) { L('share', { kickFailed: e.message }); }
-  alo.screenKey();
+  if (SH === sh) alo.screenKey();
 }
 
 // раз в 10 с — в лог телефона, чтобы по «Отправить лог» было видно, где теряется картинка
@@ -1419,6 +1543,10 @@ async function groupShareStats(sh) {
     const previous = sh.groupEncoderSamples.get(p.id), at = video.timestamp;
     const fps = previous && at > previous.at && video.framesEncoded >= previous.frames ?
       (video.framesEncoded - previous.frames) * 1000 / (at - previous.at) : (video.framesPerSecond || 0);
+    if (!p.closed && video.powerEfficientEncoder === false && !p.swEnc) {
+      p.swEnc = true;
+      if (SH === sh && sh.q.fps <= 30) grpTuneVideo(p);
+    }
     sh.groupEncoderSamples.set(p.id, { at, frames: video.framesEncoded });
     return { view: p.view || 'full', fps: Number(fps.toFixed(1)), frames: video.framesEncoded,
       sent: video.framesSent, bytes: video.bytesSent, w: video.frameWidth, h: video.frameHeight,
@@ -1432,11 +1560,10 @@ async function groupShareStats(sh) {
   const feedFps = previous && now > previous.at ? (fed - previous.frames) * 1000 / (now - previous.at) : 0;
   sh.groupFeed = { at: now, frames: fed };
   const samples = peers.filter(Boolean);
-  if (SCREEN_COMPAT.codec === 'VP8' && grpUpdateSoftwareBudget(G.share, samples, feedFps)) {
-    await grpTuneAll();
-    L('share', { softwareBudget: true, fullViewers: samples.filter(p => p.view === 'full').length });
-  }
-  shareLog(sh, { group: true, softwareBudget: !!G.share?.softwareBudget, peers: samples });
+  const full = samples.filter(p => p.view === 'full' && p.fps);
+  $('gStats').textContent = full.length ? Math.round(Math.min(...full.map(p => p.fps))) + (full.length > 1 ? '–' + Math.round(Math.max(...full.map(p => p.fps))) : '') + ' FPS' : '';
+  if (adaptPhoneScreen(sh, feedFps, samples)) await grpTuneAll();
+  if (SH === sh) shareLog(sh, { group: true, level: sh.performance?.level || 0, peers: samples });
 }
 
 async function shareStats(sh) {
@@ -1445,7 +1572,12 @@ async function shareStats(sh) {
   if (!S.tx) return;
   if (sh.dbg.noWatch) return;
   try {
-    const rep = await S.tx.video.sender.getStats();
+    const sender = S.tx.video.sender;
+    const rep = await sender.getStats();
+    if (SH !== sh || S.tx?.video?.sender !== sender) return;
+    const now = performance.now();
+    const elapsed = now - (sh.lastSampleAt || now);
+    sh.lastSampleAt = now;
     let bwe = null, rtt = null;
     rep.forEach((r) => {
       if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') {
@@ -1468,14 +1600,8 @@ async function shareStats(sh) {
       sh.fedAt = sh.frames;
       if (enc >= 0 && enc === sh.lastEnc && fed > 5) { if (++sh.encStuck >= 2) { sh.encStuck = 0; kickVideoSender(S.tx.video.sender, sh); } } else sh.encStuck = 0;
       sh.lastEnc = enc;
-      // Программному кодировщику разрешаем уменьшать картинку ради плавности.
-      // Аппаратному оставляем постоянный размер, чтобы не перезапускать его при адаптации.
-      if ((r.powerEfficientEncoder === false || r.qualityLimitationReason === 'cpu' || SCREEN_COMPAT.codec === 'VP8') && !sh.degBalanced) {
-        sh.degBalanced = true;
-        const p = S.tx.video.sender.getParameters();
-        p.degradationPreference = SCREEN_COMPAT.codec === 'VP8' ? 'maintain-framerate' : 'balanced';
-        S.tx.video.sender.setParameters(p).then(() => L('share', { degradation: p.degradationPreference, enc: info.enc })).catch(() => {});
-      }
+      const sample = { ...info, view: 'full', software: r.powerEfficientEncoder === false || /libvpx/i.test(info.enc) };
+      if (elapsed && adaptPhoneScreen(sh, fed * 1000 / elapsed, [sample])) tuneVideoSender(sender, sh.q);
       shareLog(sh, { ...info, bwe, rtt, nack: r.nackCount, pli: r.pliCount });
     });
   } catch { /* */ }
@@ -1517,8 +1643,9 @@ function shapePts(kind, a, b, asp = 16 / 9) {
 const tools = { mode: null, color: COLORS[0], kind: 'pen', w: 5, stroke: null, flushT: null, ptrLast: 0, local: new Map(), raf: 0, myPtr: null };
 
 // меню кисти: вид, толщина, цвет (открывается кнопкой цвета в режиме рисования)
-function buildDrawMenu() {
-  const box = $('drawMenu');
+function buildDrawMenu(group = false) {
+  group = group === true;
+  const box = $(group ? 'gDrawMenu' : 'drawMenu');
   if (!box) return;
   box.replaceChildren();
   const add = (cls, on, title, fill, pick) => {
@@ -1527,7 +1654,7 @@ function buildDrawMenu() {
     b.className = 'tbtn ' + cls + (on ? ' on' : '');
     b.title = title;
     fill(b);
-    b.onclick = (e) => { e.stopPropagation(); pick(); buildDrawMenu(); updateToolbar(); };
+    b.onclick = (e) => { e.stopPropagation(); pick(); buildDrawMenu(group); if (group) grpUpdateTools(); else updateToolbar(); };
     box.appendChild(b);
   };
   for (const k of DRAW_KINDS) add('', k.id === tools.kind, k.name, (b) => { b.textContent = k.icon; }, () => { tools.kind = k.id; });
@@ -1536,7 +1663,10 @@ function buildDrawMenu() {
   for (const z of DRAW_SIZES) add('', z.w === tools.w, z.name, (b) => { const i = document.createElement('i'); i.className = 'tsize'; i.style.height = z.w + 'px'; b.appendChild(i); }, () => { tools.w = z.w; });
   sep();
   for (const c of COLORS) add('color', c === tools.color, 'Цвет', (b) => { b.style.background = c; }, () => { tools.color = c; });
-  $('toolDraw').textContent = DRAW_KINDS.find((k) => k.id === tools.kind)?.icon || '✏️';
+  const perm = group ? grpViewPeer(G.focus)?.perm : S.friendPerm;
+  if (perm?.drawKeep) add('draw-keep', !!tools.keep, 'Оставить до очистки',
+    b => { b.textContent = 'Оставить'; b.setAttribute('aria-pressed', String(!!tools.keep)); }, () => { tools.keep = !tools.keep; });
+  $(group ? 'gToolDraw' : 'toolDraw').textContent = DRAW_KINDS.find((k) => k.id === tools.kind)?.icon || '✏️';
 }
 const CV = { state: 'off', perm: {}, link: null, hbTimer: null, reqTimer: null, padTimer: null, lastPad: '', lastPadSent: 0, hadPad: false, keys: new Set() };
 const n4 = (x) => Math.round(x * 10000) / 10000;
@@ -1624,10 +1754,10 @@ function drawLocal() {
   const now = Date.now();
   let alive = false;
   for (const [id, s] of tools.local) {
-    const age = s.done ? now - s.ts : 0;
+    const age = s.done && !s.keep ? now - s.ts : 0;
     const a = age < 2500 ? 1 : 1 - (age - 2500) / 1500;
     if (a <= 0) { tools.local.delete(id); continue; }
-    alive = true;
+    if (!s.keep) alive = true;
     g.globalAlpha = a * (s.hl ? 0.45 : 1); g.strokeStyle = s.c; g.lineWidth = s.w || 4; g.lineCap = 'round'; g.lineJoin = 'round';
     g.beginPath();
     s.pts.forEach(([x, y], i) => (i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y))));
@@ -1649,7 +1779,7 @@ function flushStroke(done) {
   if (!st) return;
   let pts = st.pending.splice(0);
   if (st.shape) { if (!done) return; pts = tools.local.get(st.id)?.pts || [st.a]; } // фигура уходит целиком, когда отпустил
-  if (pts.length || done) send({ t: 'draw', id: st.id, c: st.c, w: st.w, hl: st.hl ? 1 : 0, pts: pts.slice(0, 300), done: !!done });
+  if (pts.length || done) send({ t: 'draw', id: st.id, keep: st.keep ? 1 : 0, c: st.c, w: st.w, hl: st.hl ? 1 : 0, pts: pts.slice(0, 300), done: !!done });
   if (done) tools.stroke = null;
 }
 
@@ -1683,13 +1813,36 @@ const SVID_SEC = 6 * 3600;
 let placer = null; // { file, url, x, y, w, aspect, el, vid: { dur, snd, vol } | null }
 let svidOut = null;
 
-function probeVideo(file) {
+function mediaTarget(id) {
+  if (id) {
+    const peer = G.peers.get(id), host = G.tiles.get(id);
+    if (!peer || !host || !peer.perm?.mediaShare) return null;
+    return { peer, host, chan: peer.chan, nick: grpNick(id), share: peer.perm.mediaShare,
+      perm: { ...peer.perm, vid: true, mediaLong: true, mediaMax: peer.perm.mediaMax || 100 * 1048576 } };
+  }
+  return { host: $('screenView'), chan: S.fileChan, nick: S.friendNick, perm: S.friendPerm };
+}
+function validMediaTarget(t) {
+  if (!t || t.chan?.fdc.readyState !== 'open') return false;
+  const p = t.peer;
+  if (!p) return S.connected && t.chan === S.fileChan && S.friendPerm?.react && !$('remoteScreenWrap').classList.contains('hidden');
+  return G.active && G.peers.get(p.id) === p && p.connected && !p.closed && p.sharing && p.perm?.react &&
+    t.share === p.perm.mediaShare && G.tiles.get(p.id) === t.host;
+}
+function placementRect(t) {
+  return t.peer ? grpVideoRect(t.host.querySelector('video')) : videoRect();
+}
+function mediaJob(target) {
+  return { mediaShare: target.share, mediaValid: () => validMediaTarget(target) };
+}
+
+function probeVideo(file, target) {
   return new Promise((resolve) => {
-    if (!S.friendPerm?.vid) { toast(`У ${S.friendNick} старая версия alloconnect — видео на экран появится, когда он обновится`); resolve(null); return; }
+    if (!target.perm?.vid) { toast(`У ${target.nick} старая версия alloconnect — видео на экран появится, когда он обновится`); resolve(null); return; }
     if (svidOut && !svidOut.echo) { toast('Подожди — предыдущее видео ещё отправляется'); resolve(null); return; }
-    if (/^audio\//.test(file.type) && !S.friendPerm?.mediaLong) { toast('Для звука на демонстрации другу нужно обновить alloconnect'); resolve(null); return; }
+    if (/^audio\//.test(file.type) && !target.perm?.mediaLong) { toast('Для звука на демонстрации другу нужно обновить alloconnect'); resolve(null); return; }
     if (file.size > SVID_MAX) { toast('Медиа больше 512 МБ'); resolve(null); return; }
-    if (file.size > 100 * 1048576 && !S.friendPerm?.mediaLong) { toast('Для большого медиа другу нужно обновить alloconnect'); resolve(null); return; }
+    if (file.size > 100 * 1048576 && !target.perm?.mediaLong) { toast('Для большого медиа другу нужно обновить alloconnect'); resolve(null); return; }
     if (file.size > 100 * 1048576 && !confirm('Файл больше 100 МБ. Отправить его другу?')) { resolve(null); return; }
     const url = URL.createObjectURL(file);
     const v = document.createElement('video');
@@ -1702,7 +1855,7 @@ function probeVideo(file) {
       if (v.duration === Infinity && !v.__seek) { v.__seek = true; v.ontimeupdate = () => { v.ontimeupdate = null; v.currentTime = 0; v.onloadedmetadata(); }; v.currentTime = 1e9; return; }
       const dur = v.duration;
       if (!/^audio\//.test(file.type) && (!v.videoWidth || !v.videoHeight)) { done(null, 'В файле нет видео, которое можно показать'); return; }
-      if (!S.friendPerm?.mediaLong && dur > 60.5) { done(null, 'Для видео длиннее минуты другу нужно обновить alloconnect'); return; }
+      if (!target.perm?.mediaLong && dur > 60.5) { done(null, 'Для видео длиннее минуты другу нужно обновить alloconnect'); return; }
       if (!Number.isFinite(dur) || dur > SVID_SEC + 0.5) { done(null, Number.isFinite(dur) ? `Медиа длиннее 6 часов` : 'Не удалось определить длительность медиа'); return; }
       const prepared = /webm/i.test(file.type) ? await webmWithDuration(file,dur) : file;
       done({ url, dur, file: prepared, aspect: /^audio\//.test(file.type) ? 0.2 : v.videoHeight / v.videoWidth });
@@ -1712,20 +1865,22 @@ function probeVideo(file) {
   });
 }
 
-function startPlacement(file) {
-  if (!file || $('remoteScreenWrap').classList.contains('hidden')) return;
-  if (!S.friendPerm?.react) { toast(`${S.friendNick} не включил картинки и видео на экран в настройках`); return; }
+function startPlacement(file, target = mediaTarget()) {
+  if (!file) return;
+  if (!validMediaTarget(target)) { toast('Показ экрана завершён или медиа недоступны'); return; }
+  if (!target.perm?.react) { toast(`${target.nick} не включил картинки и видео на экран в настройках`); return; }
   if (/^audio\//.test(file.type || '') || VID_TYPES.test(file.type || '') || (!file.type && /\.(mp4|webm|mov|mkv)$/i.test(file.name || ''))) {
-    probeVideo(file).then((info) => { if (info && !$('remoteScreenWrap').classList.contains('hidden')) openPlacer(info.file || file, info); else if (info) URL.revokeObjectURL(info.url); });
+    probeVideo(file, target).then((info) => { if (info && validMediaTarget(target) && (!target.peer || G.focus === target.peer.id)) openPlacer(info.file || file, info, target); else if (info) URL.revokeObjectURL(info.url); });
     return;
   }
   if (!IMG_TYPES.test(file.type)) { toast('Нужна картинка, гифка или видео (png, jpg, gif, webp, mp4, webm)'); return; }
   if (file.size > 8 * 1024 * 1024) { toast('Картинка больше 8 МБ — выбери поменьше'); return; }
-  openPlacer(file, null);
+  openPlacer(file, null, target);
 }
 
-function openPlacer(file, vinfo) {
+function openPlacer(file, vinfo, target) {
   cancelPlacement();
+  if (target.peer && GT.mode) grpSetTool(GT.mode);
   if (tools.mode) setTool(tools.mode);
   const url = vinfo ? vinfo.url : URL.createObjectURL(file);
   const o = settings();
@@ -1733,28 +1888,28 @@ function openPlacer(file, vinfo) {
   el.className = 'placer';
   const media = vinfo ? `<video src="${url}" muted loop playsinline autoplay></video>` : `<img src="${url}" alt="">`;
   const vidCtl = vinfo
-    ? `<label class="placer-snd"><input type="checkbox" class="placer-sound"> 🔊</label><input type="range" class="placer-vol" min="0" max="100" step="5"><b class="placer-volval small"></b>`
+    ? `<label class="placer-snd"><input type="checkbox" class="placer-sound"> 🔊</label><input type="range" class="placer-vol" min="0" max="100" step="5"><b class="placer-volval small"></b>${/^video\//.test(file.type)?'<label class="placer-snd"><input type="checkbox" class="placer-video-bg" disabled> Убрать фон видео</label><small class="placer-video-bg-status" role="status"></small>':''}`
     : '';
   el.innerHTML = `<div class="placer-box">${media}</div>` +
     `<div class="placer-bar"><span class="placer-hint small">Двигай пальцем · размер — ползунок</span><input type="range" class="placer-size" min="5" max="90" step="1">` +
     `<button type="button" class="btn small-btn placer-rl" title="Повернуть влево">⟲</button><button type="button" class="btn small-btn placer-rr" title="Повернуть вправо">⟳</button>` +
     (vinfo ? '' : `<button type="button" class="btn small-btn placer-bg" title="Убрать однотонный фон. Ещё раз — вернуть">✂ Фон</button>`) + `${vidCtl}<label class="placer-snd"><input type="checkbox" class="placer-frame"> Рамка</label><label class="placer-snd"><input type="checkbox" class="placer-nick"> Имя</label>` +
     `<button type="button" class="btn primary small-btn placer-send">Отправить</button><button type="button" class="btn small-btn placer-cancel">✕</button></div>`;
-  placer = { file, url, x: 0.5, y: 0.35, w: vinfo ? 0.35 : 0.3, r: 0, aspect: vinfo ? vinfo.aspect : 1, el,
+  placer = { target, file, url, x: 0.5, y: 0.35, w: vinfo ? 0.35 : 0.3, r: 0, aspect: vinfo ? vinfo.aspect : 1, el,
     vid: vinfo ? { dur: vinfo.dur, snd: o.svidSound !== false, vol: Number.isFinite(o.svidVol) ? o.svidVol : 70 } : null };
-  $('screenView').appendChild(el);
+  target.host.appendChild(el);
   el.querySelector('.placer-frame').checked=o.mediaFrame!==false;
   el.querySelector('.placer-nick').checked=o.mediaNick!==false;
   if (!vinfo) {
     const img = el.querySelector('img');
     img.onload = () => { if (placer?.el === el) { placer.aspect = img.naturalHeight / Math.max(1, img.naturalWidth); layoutPlacer(); } };
-  } else applyPreviewVol();
+  } else {applyPreviewVol();bindMobileVideoBackground(placer);}
   const box = el.querySelector('.placer-box');
   let drag = null;
   box.addEventListener('pointerdown', (e) => { e.preventDefault(); try { box.setPointerCapture(e.pointerId); } catch { /* */ } drag = { sx: e.clientX, sy: e.clientY, x: placer.x, y: placer.y }; });
   box.addEventListener('pointermove', (e) => {
     if (!drag || !placer) return;
-    const r = videoRect();
+    const r = placementRect(target);
     placer.x = drag.x + (e.clientX - drag.sx) / r.w;
     placer.y = drag.y + (e.clientY - drag.sy) / r.h;
     layoutPlacer();
@@ -1773,10 +1928,11 @@ function openPlacer(file, vinfo) {
   el.querySelector('.placer-rr').onclick = () => rot(placer.r + 90);
   // ✂ Фон (ПК 1.21): однотонный фон по краям — прозрачный (картинки и гифки); второе нажатие — вернуть исходник
   const bgBtn = el.querySelector('.placer-bg');
-  if(bgBtn){const mode=document.createElement('select');mode.className='placer-bg-mode';mode.setAttribute('aria-label','Способ удаления фона');for(const [value,text] of [['normal','Обычный фон'],['person','Нейросеть: человек'],['object','Нейросеть: предмет']]){const o=document.createElement('option');o.value=value;o.textContent=text;mode.appendChild(o);}bgBtn.before(mode);}
+  if(bgBtn){const mode=document.createElement('select');mode.className='placer-bg-mode';mode.setAttribute('aria-label','Способ удаления фона');for(const [value,text] of [['normal','Обычный фон'],['person','Нейросеть: человек'],['object','Нейросеть: предмет'],['birefnet','Высокое качество — BiRefNet Lite']]){const o=document.createElement('option');o.value=value;o.textContent=text;mode.appendChild(o);}bgBtn.before(mode);}
   if (bgBtn) bgBtn.onclick = async () => {
     const p = placer;
-    if (!p || p.bgBusy) return;
+    if (!p) return;
+    if(p.bgBusy){p.bgAbort?.abort();return;}
     if (p.orig) {
       URL.revokeObjectURL(p.url);
       Object.assign(p, { file: p.orig.file, url: URL.createObjectURL(p.orig.file), orig: null });
@@ -1785,13 +1941,15 @@ function openPlacer(file, vinfo) {
       return;
     }
     p.bgBusy = true;
-    bgBtn.textContent = '✂ …';
+    const abort=p.bgAbort=new AbortController(),mode=el.querySelector('.placer-bg-mode').value,sendButton=el.querySelector('.placer-send');
+    const stop=()=>{if(AI_WEB.kind===mode)aiStopWorker();};abort.signal.addEventListener('abort',stop,{once:true});
+    bgBtn.textContent = 'Отменить обработку';sendButton.disabled=true;el.querySelector('.placer-bg-mode').disabled=true;
     try {
       const kind = window.sniffImage?.(new Uint8Array(await p.file.slice(0, 256 * 1024).arrayBuffer()));
       const type = kind?.mime || p.file.type;
-      const mode=el.querySelector('.placer-bg-mode')?.value||'normal';
-      if(mode!=='normal')await aiPrepare(mode);
-      let r = mode==='normal' ? await window.removeBg?.(p.file,type) : await window.removeBgAi?.(p.file,type,mode,(i,n)=>{bgBtn.textContent=i+'/'+n;});
+      if(mode!=='normal')await aiPrepare(mode,{signal:abort.signal});abort.signal.throwIfAborted();
+      let r = mode==='normal' ? await window.removeBg?.(p.file,type) : await window.removeBgAi?.(p.file,type,mode,(i,n)=>{bgBtn.textContent='Отменить · '+i+'/'+n;},384,abort.signal);
+      abort.signal.throwIfAborted();
       if (mode==='normal' && r && r.blob.size > 7.5 * 1024 * 1024) r = await window.removeBg?.(p.file, type, 40, 360); // у друга лимит 8 МБ
       if (placer !== p) return;
       if (!r || r.share < 0.02) { toast(mode==='normal'?'Однотонного фона по краям не нашлось':'Нейросеть не выделила фон на этом изображении'); return; }
@@ -1804,7 +1962,7 @@ function openPlacer(file, vinfo) {
       el.querySelector('img').src = p.url;
       bgBtn.classList.add('on');
       L('screenimg', { bgRemoved: Math.round(r.share * 100) });
-    } catch (e) { toast('Не получилось убрать фон: ' + (e.message || e)); } finally { p.bgBusy = false; bgBtn.textContent = '✂ Фон'; }
+    } catch (e) { if(e.name!=='AbortError'&&placer===p)toast('Не получилось убрать фон: ' + (e.message || e)); } finally { abort.signal.removeEventListener('abort',stop);p.bgBusy = false;p.bgAbort=null;bgBtn.textContent='✂ Фон';sendButton.disabled=false;el.querySelector('.placer-bg-mode').disabled=false; }
   };
   el.querySelector('.placer-send').onclick = commitPlacement;
   el.querySelector('.placer-cancel').onclick = cancelPlacement;
@@ -1823,8 +1981,8 @@ function applyPreviewVol() {
 
 function layoutPlacer() {
   if (!placer) return;
-  const r = videoRect();
-  const br = $('screenView').getBoundingClientRect();
+  const r = placementRect(placer.target);
+  const br = placer.target.host.getBoundingClientRect();
   if (!r.w || !r.h) return;
   const { width: wpx, height: hpx, x, y } = mediaPlacement(r, placer, placer.aspect);
   placer.x = x / r.w;
@@ -1836,6 +1994,7 @@ function layoutPlacer() {
 
 function cancelPlacement() {
   if (!placer) return;
+  placer.bgAbort?.abort();
   const v = placer.el.querySelector('video');
   if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
   placer.el.remove();
@@ -1844,16 +2003,22 @@ function cancelPlacement() {
 }
 
 // у себя показываем там же, где увидит друг (его оверлей в стрим не попадает)
-function placeEcho(box, pl, aspect) {
-  const r = videoRect();
-  const br = $('screenView').getBoundingClientRect();
+function placeEcho(box, pl, aspect, target) {
+  const r = placementRect(target);
+  const br = target.host.getBoundingClientRect();
   const { width: wpx, height: hpx, x, y } = mediaPlacement(r, pl, aspect);
   Object.assign(box.style, { left: (r.x - br.left + x - wpx / 2) + 'px', top: (r.y - br.top + y - hpx / 2) + 'px', width: wpx + 'px', height: hpx + 'px', rotate: pl.r ? pl.r + 'deg' : '' });
 }
 
 function commitPlacement() {
   if (!placer) return;
-  const p = placer;
+  if(placer.bgBusy){toast('Дождись завершения обработки или отмени её');return;}
+  const p = placer, target = p.target;
+  if (!validMediaTarget(target)) { cancelPlacement(); toast('Демонстрация изменилась'); return; }
+  if (p.vid && target.perm?.mediaMax && p.file.size > target.perm.mediaMax) {
+    toast('Устройство друга принимает видео до ' + fmtSize(target.perm.mediaMax));
+    return;
+  }
   const frame=p.el.querySelector('.placer-frame').checked,nick=p.el.querySelector('.placer-nick').checked;
   store.set('settings',{...settings(),mediaFrame:frame,mediaNick:nick});
   const pl = { x: n4(p.x), y: n4(p.y), w: n4(p.w), frame,nick,...(p.r ? { r: p.r } : {}) };
@@ -1861,42 +2026,42 @@ function commitPlacement() {
   if (pv) { pv.pause(); pv.removeAttribute('src'); pv.load(); }
   p.el.remove();
   placer = null;
-  if (!S.friendPerm?.react || !S.fileChan) { URL.revokeObjectURL(p.url); toast(`${S.friendNick} выключил картинки на экран`); return; }
   if (p.vid) { sendScreenVideo(p, pl); return; }
-  S.fileChan.queue([p.file], 'screenimg', { pl });
+  target.chan.queue([p.file], 'screenimg', { ...mediaJob(target), pl });
   L('screenimg', { sent: true, w: pl.w });
   const box = document.createElement('div');
   box.className = 'screenimg-echo';
   const im = document.createElement('img');
   im.src = p.url;
   box.appendChild(im);
-  $('screenView').appendChild(box);
-  placeEcho(box, pl, p.aspect);
+  target.host.appendChild(box);
+  placeEcho(box, pl, p.aspect, target);
   setTimeout(() => { box.remove(); URL.revokeObjectURL(p.url); }, 6500);
 }
 
 function sendScreenVideo(p, pl) {
+  const target = p.target;
   stopScreenVideo(true);
   const vol = p.vid.vol / 100;
   const snd = p.vid.snd && p.vid.vol > 0;
   store.set('settings', { ...settings(), svidVol: p.vid.vol, svidSound: p.vid.snd });
   const status = document.createElement('div');
   status.className = 'svid-status';
-  status.textContent = '🎬 Видео → ' + S.friendNick + ': 0%';
-  $('screenView').appendChild(status);
+  status.textContent = '🎬 Видео → ' + target.nick + ': 0%';
+  target.host.appendChild(status);
   const size = p.file.size;
-  svidOut = { fid: crypto.getRandomValues(new Uint32Array(1))[0], url: p.url, aspect: p.aspect, pl, vol, snd, status, echo: null };
+  svidOut = { target, fid: crypto.getRandomValues(new Uint32Array(1))[0], url: p.url, aspect: p.aspect, pl, vol, snd, status, echo: null };
   const my = svidOut;
   const ui = {
-    progress: (n) => { if (svidOut === my) status.textContent = `🎬 Видео → ${S.friendNick}: ${Math.floor((100 * n) / Math.max(1, size))}%`; },
+    progress: (n) => { if (svidOut === my) status.textContent = `🎬 Видео → ${target.nick}: ${Math.floor((100 * n) / Math.max(1, size))}%`; },
     done: () => {
       if (svidOut !== my) return;
-      status.textContent = `🎬 Видео у ${S.friendNick}, запускается…`;
+      status.textContent = `🎬 Видео у ${target.nick}, запускается…`;
       setTimeout(() => { if (svidOut === my && !my.echo) { status.remove(); URL.revokeObjectURL(my.url); svidOut = null; } }, 15000);
     },
     fail: (msg) => { if (svidOut !== my) return; status.remove(); URL.revokeObjectURL(my.url); svidOut = null; toast('Видео не отправилось: ' + msg); },
   };
-  S.fileChan.queue([p.file], 'screenvid', { fid:my.fid, pl, vol: Math.round(vol * 100) / 100, snd, ui });
+  target.chan.queue([p.file], 'screenvid', { ...mediaJob(target), fid:my.fid, pl, vol: Math.round(vol * 100) / 100, snd, ui });
   L('screenvid', { sent: true, w: pl.w, mb: Math.round(size / 1048576), snd });
 }
 
@@ -1912,8 +2077,8 @@ function startVideoEcho() {
   v.volume = my.vol;
   v.muted = !my.snd || S.deafened;
   box.appendChild(v);
-  $('screenView').appendChild(box);
-  placeEcho(box, my.pl, my.aspect);
+  my.target.host.appendChild(box);
+  placeEcho(box, my.pl, my.aspect, my.target);
   my.echo = box;
   let ended = false, timer;
   const end = () => {
@@ -1935,7 +2100,11 @@ function startVideoEcho() {
 function stopScreenVideo(notify = false) {
   const current = svidOut;
   if (!current) return;
-  if (notify) send({ t: 'svid-cancel', fid: current.fid });
+  if (notify) {
+    const msg = { t: 'svid-cancel', fid: current.fid };
+    if (current.target.peer) current.target.chan.sendFileControl(msg);
+    else send(msg);
+  }
   current.status.remove();
   if (current.end) current.end();
   else { pauseMediaIn(current.echo, true); current.echo?.remove(); URL.revokeObjectURL(current.url); }
@@ -1944,8 +2113,9 @@ function stopScreenVideo(notify = false) {
 
 function onVideoRefused(why) {
   if (!svidOut) return;
+  const nick = svidOut.target.nick;
   stopScreenVideo();
-  const txt = { off: `${S.friendNick} выключил картинки и видео на экран`, big: 'Видео слишком большое для друга', fmt: `У ${S.friendNick} это видео не открылось`, long: 'Видео длиннее минуты', busy: `${S.friendNick} сейчас не стримит` }[why];
+  const txt = { off: `${nick} выключил картинки и видео на экран`, big: 'Видео слишком большое для друга', fmt: `У ${nick} это видео не открылось`, long: 'Видео длиннее минуты', busy: `${nick} сейчас не стримит` }[why];
   toast(txt || 'Друг не принял видео');
 }
 
@@ -2244,8 +2414,10 @@ function bindLiveTools() {
       const w = hl ? Math.min(14, tools.w * 2 + 4) : tools.w;
       const shape = !['pen', 'hl'].includes(tools.kind) ? tools.kind : null;
       $('drawMenu').classList.add('hidden');
-      tools.stroke = { id, c: tools.color, w, hl, shape, a: p, pending: shape ? [] : [p], pointer: e.pointerId };
-      tools.local.set(id, { c: tools.color, w, hl, pts: [p], done: false, ts: Date.now() });
+      const keep = !!tools.keep && !!S.friendPerm?.drawKeep;
+      tools.stroke = { id, c: tools.color, keep, w, hl, shape, a: p, pending: shape ? [] : [p], pointer: e.pointerId };
+      if (tools.local.size >= 256) tools.local.delete(tools.local.keys().next().value);
+      tools.local.set(id, { c: tools.color, keep, w, hl, pts: [p], done: false, ts: Date.now() });
       clearInterval(tools.flushT);
       if (!shape) tools.flushT = setInterval(() => flushStroke(false), 50);
       kickLocal();
@@ -2313,6 +2485,7 @@ function bindLiveTools() {
   });
   $('clipSave').onclick = () => { if (S.clipFile) saveBlob(S.clipFile, S.clipFile.name, 'video/mp4'); };
   $('clipSend').onclick = () => {
+    if (G.active && S.clipFile) { grpQueueFiles([S.clipFile]); closeClipPreview(); return; }
     if (!S.connected || !S.fileChan || !S.clipFile) { toast('Друг не в звонке'); return; }
     S.fileChan.queue([S.clipFile]);
     closeClipPreview();
@@ -2405,6 +2578,7 @@ async function prepare(setup) {
     const fresh = await acquireMic();
     if (!active()) { fresh.getTracks().forEach((t) => t.stop()); return false; }
     S.mic = fresh;
+    monitorMic(fresh);
     await attachMicChain(S.mic).catch((e) => L('ns', { attachFailed: e.message }));
     if (!active()) { if (S.mic === fresh) releaseMic(); return false; }
     const t = S.mic.getAudioTracks()[0];
@@ -2444,7 +2618,7 @@ function leaveCall() {
   L('call', { leave: true });
   camReset();
   S.peerCam = false;
-  if (S.waiting) { alo.friendsSend({ id: S.waiting.id, msg: { t: 'call-closed' } }); S.waiting = null; }
+  if (S.waiting) { sendFriendPacket({ id: S.waiting.id, msg: { t: 'call-closed' } }); S.waiting = null; }
   $('waitBar').classList.add('hidden');
   $('btnAddFriend').classList.add('hidden');
   S.peerIdent = null;
@@ -2494,7 +2668,7 @@ function setMuted(v) {
   applyMicEnabled();
   spUpdateGains();
   updateMyControls();
-  send({ t: 'state', muted: S.muted, deaf: S.deafened });
+  send({ t: 'state', muted: S.muted || !!micIssue(), deaf: S.deafened });
   sound(v ? 'mute' : 'unmute');
 }
 function setDeafened(v) {
@@ -2504,11 +2678,11 @@ function setDeafened(v) {
   $('remoteScreen').muted = v;
   applyMicEnabled();
   updateMyControls();
-  send({ t: 'state', muted: S.muted, deaf: S.deafened });
+  send({ t: 'state', muted: S.muted || !!micIssue(), deaf: S.deafened });
   sound(v ? 'mute' : 'unmute');
 }
 function updateMyControls() {
-  const micOff = S.muted || S.deafened;
+  const micOff = S.muted || S.deafened || !!micIssue();
   const ptt = pttOn() && !micOff;
   $('btnMute').classList.toggle('off', micOff || (ptt && !S.pttDown));
   $('btnMute').classList.toggle('mic-muted', micOff);
@@ -2645,6 +2819,7 @@ const HIST_MAX = 400;
 function newConvBox() { const b = document.createElement('div'); b.className = 'conv'; return b; }
 function getConv(id, nick) {
   if (!id) return null;
+  id = contactId(id);
   let c = convs.get(id);
   if (!c) { c = { id, nick: nick || 'Друг', box: newConvBox(), loaded: false, unread: 0, pending: [] }; convs.set(id, c); }
   if (nick) c.nick = nick;
@@ -2726,6 +2901,9 @@ function scrollEnd(conv, force) {
 }
 const newMid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 function histGet(id) { return window.accountLabData?.ready?accountLabData.getHistory(id):store.get('hist.' + id, []); }
+function contactHistory(id) {
+  return typeof ContactDevices === 'undefined' ? foldOps(histGet(id)) : ContactDevices.history(contactIds(id).map(value=>({id:value,rows:histGet(value)})));
+}
 function accountHistorySet(id,rows){if(window.accountLabData?.ready)return accountLabData.setHistory(id,rows);store.set('hist.'+id,rows)}
 function record(conv, entry) {
   if (!conv) return;
@@ -2741,14 +2919,17 @@ function recordStatus(conv, mid, st) {
   const h = histGet(conv.id);
   const e = h.find((x) => x.mid === mid);
   if (e) { e.st = st; accountHistorySet(conv.id, h); }
+  else record(conv, {type:'status',ref:mid,st});
 }
 function clearHistory(conv) {
   if (!conv?.id) return;
   clearComposeReferences(conv);
   pauseMediaIn(conv.box, true);
-  historyFiles.clear(conv.id).catch(e=>L('history',{fileClearError:String(e.message)}));
-  store.del('hist.' + conv.id);
-  window.accountLabData?.ready&&accountLabData.clearHistory(conv.id);
+  for(const id of contactIds(conv.id)){
+    historyFiles.clear(id).catch(e=>L('history',{fileClearError:String(e.message)}));
+    store.del('hist.' + id);
+    window.accountLabData?.ready&&accountLabData.clearHistory(id);
+  }
   conv.box.replaceChildren();
   conv.msgs?.clear?.();
   conv.loaded = true;
@@ -2774,7 +2955,7 @@ function confirmBtn(btn, ask, act) {
 function loadHistory(conv) {
   if (!conv?.id || conv.loaded) return;
   conv.loaded = true;
-  const items = foldOps(histGet(conv.id));
+  const items = contactHistory(conv.id);
   const frag = document.createElement('div');
   for (const e of items) {
     const mine = e.who === 'me';
@@ -2782,14 +2963,15 @@ function loadHistory(conv) {
     const opt = { who:e.who, mid: cleanMid(e.mid) || undefined, re: e.re, react: e.react, edited: e.edited, deleted: e.deleted };
     if (e.type === 'text') {
       const m = chatMsg(conv, who, String(e.text || ''), mine, e.ts, frag, opt);
-      if (e.st === 'fail') markUndelivered(m);
+      if (mine && conv.group) grpRestoreReceipt(conv, e, m);
+      else if (e.st === 'fail') markUndelivered(m);
       else if (mine) { setTickEl(m, e.st==='queued'?'queued':e.st === 'read' ? 'read' : 'sent'); if (e.st === 'read' && opt.mid) { const it = conv.msgs?.get(opt.mid); if (it) it.read = true; } }
     }
     else if (e.type === 'file') {
       const placeholder=chatMsg(conv, who, e.st ? '🙂 Стикер' : '📄 '+(e.name||'файл'), mine, e.ts, frag, { ...opt, type:'file',etext:e.name||'файл' });
-      const epoch=historyFiles.stamp(conv.id);
-      historyFiles.get(conv.id,e.mid).then(saved=>{
-        if(!saved||e.deleted||epoch!==historyFiles.stamp(conv.id)||!placeholder.parentNode)return;
+      const source=e._historyId||conv.id,epoch=historyFiles.stamp(source);
+      historyFiles.get(source,e.mid).then(saved=>{
+        if(!saved||e.deleted||epoch!==historyFiles.stamp(source)||!placeholder.parentNode)return;
         const box=document.createDocumentFragment(), restored=fileBubble({...conv,box},who,saved.meta,mine,{...opt,restored:true});
         restored.done(URL.createObjectURL(saved.blob),saved.blob);placeholder.replaceWith(...box.childNodes);
       }).catch(err=>L('history',{fileLoadError:String(err.message)}));
@@ -2895,7 +3077,7 @@ function flushRead(conv) {
   if (!conv?.unseen?.length || !convVisible(conv)) return;
   const mids = conv.unseen.splice(0, 200);
   if (S.inCall && S.callConv === conv && S.connected) send({ t: 'read', mids });
-  else if (conv.id) alo.friendsSend({ id: conv.id, msg: { t: 'dm-read', mids } });
+  else if (conv.id) sendFriendPacket({ id: conv.id, msg: { t: 'dm-read', mids } });
 }
 function flushReadAll() { for (const c of convs.values()) flushRead(c); if (S.callConv && !S.callConv.id) flushRead(S.callConv); }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(flushReadAll, 300); });
@@ -3005,7 +3187,7 @@ function renderReacts(conv, el, e) {
 function canOps(conv) {
   if(G.active && G.conv===conv)return true;
   if (S.inCall && S.callConv === conv) return !!S.friendPerm?.ops;
-  const f = friendsList.find((x) => x.id === conv.id);
+  const f = contactFriend(conv.id);
   return !f?.ver || verGe(f.ver, '1.14.0');
 }
 function cleanOp(o) {
@@ -3018,17 +3200,17 @@ function cleanOp(o) {
 async function sendMsgOp(conv, raw) {
   const op = cleanOp({ ...raw, ts: Date.now() });
   if (!op || !conv) return false;
-  if (op.op !== 'react' && window.accountLab?.ownsRelayedDm?.(conv.id, op.ref)) {
+  if (op.op !== 'react' && contactIds(conv.id).some(id=>window.accountLab?.ownsRelayedDm?.(id, op.ref))) {
     toast('Сообщение можно изменить или удалить на компьютере, через который оно отправлено');
     return false;
   }
   if (!canOps(conv)) { toast(`У ${conv.nick} старая версия alloconnect — это заработает, когда он обновится`); return false; }
   let ok = false;
   const queued=conv.msgs?.get(op.ref)?.el.querySelector('.tick')?.dataset.state==='queued';
-  if(queued&&conv.id){const r=await alo.friendsSend({id:conv.id,msg:{t:'dm-op',...op}});ok=!!r.ok;if(!ok){toast(r.error||'Не удалось изменить сообщение в очереди');return false;}}
+  if(queued&&conv.id){const r=await sendFriendPacket({id:conv.id,msg:{t:'dm-op',...op}});ok=!!r.ok;if(!ok){toast(r.error||'Не удалось изменить сообщение в очереди');return false;}}
   else if(G.active && G.conv===conv){grpSendAll({t:'chat-op',...op});ok=true;}
   else if (S.inCall && S.callConv === conv && S.dc?.readyState === 'open') { send({ t: 'chat-op', ...op }); ok = true; }
-  else if (conv.id) { const r = await alo.friendsSend({ id: conv.id, msg: { t: 'dm-op', ...op } }); ok = !!r.ok; if(!ok&&r.error){toast(r.error);return false;} }
+  else if (conv.id) { const r = await sendFriendPacket({ id: conv.id, msg: { t: 'dm-op', ...op } }); ok = !!r.ok; if(!ok&&r.error){toast(r.error);return false;} }
   if (!ok) { toast(`Не доставлено — ${conv.nick} не в сети`); return false; }
   applyOp(conv, op, 'me');
   return true;
@@ -3045,7 +3227,7 @@ function applyOp(conv, raw, by) {
       it.e.react = { ...(it.e.react || {}) };
       if (op.e) it.e.react[by] = op.e; else delete it.e.react[by];
       renderReacts(conv, it.el, it.e);
-      if (by === 'peer' && op.e && it.e.who === 'me') {
+      if (by === 'peer' && op.e && it.e.who === 'me'&&myPresence!=='dnd') {
         const visible = (dmOpen === conv && $('dm').classList.contains('active')) || (S.inCall && S.callConv === conv && S.chatOpen);
         if (!visible) toast(`${conv.nick}: ${op.e} на «${snip(it.e.text, 40)}»`);
       }
@@ -3058,7 +3240,7 @@ function applyOp(conv, raw, by) {
       markEdited(it.el);
     } else if (op.op === 'del') renderDeleted(it.el, it.e);
   }
-  if(op.op==='del'&&conv.id&&(it||histGet(conv.id).some(e=>e.mid===op.ref&&e.who===by))) historyFiles.remove(conv.id,op.ref).catch(()=>{});
+  if(op.op==='del'&&conv.id){const ids=new Set(contactIds(conv.id).filter(id=>histGet(id).some(e=>e.mid===op.ref&&e.who===by)));if(it)ids.add(conv.id);for(const id of ids)historyFiles.remove(id,op.ref).catch(()=>{});}
   record(conv, { type: 'op', op: op.op, ref: op.ref, who: by, e: op.e, text: op.text, ts: op.ts });
 }
 // история: действия применяются к записям, к которым относятся (как это делает ПК при загрузке)
@@ -3189,11 +3371,13 @@ function bindMsgUi() {
     hideMsgActs();
   });
   $('chatSearchBtn').onclick = () => toggleSearch('call');
+  $('gSearchBtn').onclick = () => toggleSearch('group');
   $('dmSearchBtn').onclick = () => toggleSearch('dm');
 }
 
 /* ---------- Поиск по истории (она на телефоне — в памяти окна) ---------- */
 const searches = {
+  group: { host: 'gMessages', conv: () => G.conv, el: null, t: 0 },
   call: { host: 'messages', conv: () => S.callConv, el: null, t: 0 },
   dm: { host: 'dmMessages', conv: () => dmOpen, el: null, t: 0 },
 };
@@ -3231,7 +3415,7 @@ function runSearch(sr) {
   box.replaceChildren();
   if (!conv?.id || q.length < 2) return;
   const ql = q.toLowerCase();
-  const list = foldOps(histGet(conv.id)).filter((e) => !e.deleted && (e.type === 'text' || e.type === 'file') && String(e.text || e.name || '').toLowerCase().includes(ql)).reverse().slice(0, 50);
+  const list = contactHistory(conv.id).filter((e) => !e.deleted && (e.type === 'text' || e.type === 'file') && String(e.text || e.name || '').toLowerCase().includes(ql)).reverse().slice(0, 50);
   if (!list.length) { box.appendChild(Object.assign(document.createElement('div'), { className: 'ms-none', textContent: 'Ничего не нашлось' })); return; }
   for (const r of list) {
     const row = document.createElement('button');
@@ -3254,7 +3438,7 @@ function runSearch(sr) {
    Файлы в звонке: тот же формат, что у десктопа (канал files)
    ========================================================= */
 const CHUNK = 64 * 1024;
-const MAX_FILE = 2 * 1024 * 1024 * 1024;
+const MAX_FILE = 10 * 1024 * 1024 * 1024;
 const fmtSize = (n) => (n < 1024 ? n + ' Б' : n < 1048576 ? (n / 1024).toFixed(0) + ' КБ' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' МБ' : (n / 1073741824).toFixed(2) + ' ГБ');
 const fileKind = (mime) => (/^image\//.test(mime) ? 'image' : /^video\//.test(mime) ? 'video' : /^audio\//.test(mime) ? 'audio' : 'file');
 const FICON = { image: '🖼', video: '🎬', audio: '🎵', file: '📄' };
@@ -3283,10 +3467,11 @@ function fileBubble(conv, who, meta, mine, opt = {}) {
   scrollEnd(conv, mine);
   return {
     progress(done) { prog.firstChild.style.width = Math.min(100, (100 * done) / Math.max(1, meta.size)) + '%'; },
-    done(url, blob) {
+    done(url, blob, delivery) {
       if (!m.parentNode || ticket.epoch !== historyFiles.stamp(ticket.id) || (opt.mid && conv.msgs?.get(opt.mid)?.e.deleted)) { URL.revokeObjectURL(url); return; }
       if (m.fileUrl && m.fileUrl !== url) URL.revokeObjectURL(m.fileUrl);
       m.fileUrl = url;
+      if (mine && delivery != null) head.textContent += ' · ' + (typeof delivery === 'string' ? delivery : delivery ? 'Получено' : 'Без подтверждения');
       if(!opt.restored&&blob&&opt.mid) ticket.saved=historyFiles.put(ticket.id,opt.mid,meta,blob,ticket.epoch).catch(e=>{L('history',{fileSaveError:String(e.message)});toast('Файл получен, но не сохранён в истории: недостаточно места или хранилище недоступно');});
       prog.remove();
       // полученный файл — кнопка «Сохранить» (в WebView ссылка на blob сама ничего не скачивает)
@@ -3375,12 +3560,41 @@ function waitLow(fdc) {
   });
 }
 
+const FILE_OFFER_TIMEOUT = 120000;
+function promptTransfer(meta, sender, respond) {
+  const box = document.createElement('dialog');
+  box.className = 'incoming-file download-request';
+  const heading = document.createElement('h3');
+  heading.textContent = 'Принять файл?';
+  const info = document.createElement('p');
+  info.textContent = sender + ' · ' + meta.name + ' · ' + fmtSize(meta.size);
+  const controls = document.createElement('div');
+  controls.className = 'row';
+  for (const accept of [false, true]) {
+    const button = document.createElement('button');
+    button.className = accept ? 'btn primary' : 'btn';
+    button.textContent = accept ? 'Принять' : 'Отклонить';
+    button.onclick = () => respond(accept);
+    controls.appendChild(button);
+  }
+  box.append(heading, info, controls);
+  box.addEventListener('cancel', e => { e.preventDefault(); respond(false); });
+  document.body.appendChild(box);
+  box.showModal();
+  return () => { box.close(); box.remove(); };
+}
+
 class FileChan {
   constructor(fdc, getConvFn, handlers = {}) {
     this.fdc = fdc;
     this.getConv = getConvFn;
     this.handlers = handlers;
     this.incoming = new Map();
+    this.offer = null;
+    this.peerOffers = this.legacyFiles = this.peerReceipts = false;
+    const hello = () => this.sendFileControl({ t: 'file-hello', receipts: 1 });
+    if (fdc.readyState === 'open') hello();
+    else fdc.addEventListener('open', hello, { once: true });
     this.outgoing = [];
     this.sending = null;
     fdc.binaryType = 'arraybuffer';
@@ -3389,12 +3603,66 @@ class FileChan {
     fdc.addEventListener('message', (e) => { this.lastActive = Date.now(); this.onMsg(e.data); });
     fdc.addEventListener('close', () => this.fail('связь прервалась'));
   }
+  static needsOffer(meta) {
+    return (meta.p === 'chat' && !meta.st) || meta.p === 'sound';
+  }
+
+  sendFileControl(packet) {
+    try {
+      if (this.fdc.readyState !== 'open') return false;
+      this.fdc.send(JSON.stringify(packet));
+      return true;
+    } catch { return false; }
+  }
+
+  waitForFileReply(job, key, timeout, send) {
+    return new Promise((resolve) => {
+      const finish = (result) => {
+        clearTimeout(timer);
+        delete job[key];
+        resolve(result);
+      };
+      const timer = setTimeout(() => finish(false), timeout);
+      job[key] = finish;
+      if (send && !send()) finish(false);
+    });
+  }
+
+  clearOffer() {
+    const offer = this.offer;
+    if (!offer) return;
+    this.offer = null;
+    clearTimeout(offer.timer);
+    offer.dismiss?.();
+  }
+  receiveOffer(meta) {
+    const reply = accept => this.sendFileControl({ t: 'file-response', fid: meta.fid, accept });
+    if (this.offer || this.incoming.has(meta.fid)) { reply(false); return; }
+    const offer = this.offer = { meta };
+    const respond = accept => {
+      if (this.offer !== offer || offer.accepted) return;
+      offer.dismiss?.();
+      offer.dismiss = null;
+      if (!reply(accept) || !accept) { this.clearOffer(); return; }
+      offer.accepted = true;
+    };
+    offer.timer = setTimeout(() => {
+      if (this.offer !== offer) return;
+      if (offer.accepted) this.clearOffer(); else respond(false);
+    }, FILE_OFFER_TIMEOUT);
+    if (!settings().confirmDownloads) respond(true);
+    else {
+      const sender = this.handlers.from?.()?.nick || this.getConv()?.nick || 'Собеседник';
+      offer.dismiss = promptTransfer(meta, sender, respond);
+    }
+  }
   queue(list, p = 'chat', extra = {}) {
     for (const f of list) {
       if (!f) continue;
-      if (f.size > MAX_FILE) { toast(`${f.name}: больше 2 ГБ — не отправлю`); continue; }
+      if (f.size > MAX_FILE) { toast(`${f.name}: больше 10 ГБ — не отправлю`); continue; }
       const name = f.name || `картинка-${Date.now()}.png`;
       const meta = { fid: extra.fid ?? crypto.getRandomValues(new Uint32Array(1))[0], name, size: f.size, mime: f.type || 'application/octet-stream', p }; // fid — общий, если файл уходит нескольким (группа)
+      if (extra.mediaShare) meta.mediaShare = extra.mediaShare;
       if (extra.pl) meta.pl = extra.pl; // картинка/видео на экран друга: место
       if (extra.st && p === 'chat') meta.st = 1; // стикер (ПК 1.21): у получателя — без плашки файла
       if (p === 'screenvid') { meta.vol = extra.vol; meta.snd = extra.snd ? 1 : 0; }
@@ -3403,7 +3671,7 @@ class FileChan {
       const baseUi = extra.ui || ((p === 'chat' || p === 'sound') && conv ? fileBubble(conv, S.nick || 'Я', meta, true, { mid: fmid(meta.fid) }) : NOUI);
       const ui = ['avatar'].includes(p) ? baseUi : trackTransfer(meta, 'out', baseUi);
       ui.progress(0);
-      this.outgoing.push({ file: f, meta, ui, conv });
+      this.outgoing.push({ file: f, meta, ui, conv, mediaValid: extra.mediaValid });
     }
     this.pump();
   }
@@ -3415,28 +3683,53 @@ class FileChan {
       const fdc = this.fdc;
       try {
         if (job.cancelled || fdc.readyState !== 'open') throw new Error('нет связи');
-        fdc.send(JSON.stringify({ t: 'file-start', fid: job.meta.fid, name: job.meta.name, size: job.meta.size, mime: job.meta.mime, p: job.meta.p, pl: job.meta.pl, vol: job.meta.vol, snd: job.meta.snd, st: job.meta.st }));
+        const start = { t: 'file-start', ...job.meta };
+        if (FileChan.needsOffer(job.meta)) {
+          if (!this.peerOffers && !this.legacyFiles) {
+            this.legacyFiles = !await this.waitForFileReply(job, 'hello', 1000);
+          }
+          if (job.cancelled || fdc.readyState !== 'open') throw new Error('связь прервалась');
+          if (this.peerOffers) {
+            const accept = await this.waitForFileReply(job, 'approval', FILE_OFFER_TIMEOUT,
+              () => this.sendFileControl({ ...start, offer: 1 }));
+            if (!accept) {
+              this.sendFileControl({ t: 'file-cancel', fid: job.meta.fid });
+              throw new Error(job.cancelled ? 'связь прервалась' : 'получатель не принял загрузку');
+            }
+          }
+        }
+        if (job.cancelled || fdc.readyState !== 'open') throw new Error('связь прервалась');
+        if (job.mediaValid && !job.mediaValid()) throw new Error('Показ экрана завершён');
+        fdc.send(JSON.stringify(start));
         let last = 0;
         for (let off = 0; off < job.meta.size; off += CHUNK) {
           if (fdc.bufferedAmount > (8 << 20)) await waitLow(fdc);
           if (job.cancelled || fdc.readyState !== 'open') throw new Error('связь прервалась');
           const buf = await job.file.slice(off, off + CHUNK).arrayBuffer();
           if (job.cancelled || fdc.readyState !== 'open') throw new Error('передача остановлена');
+          if (job.mediaValid && !job.mediaValid()) throw new Error('Показ экрана завершён');
           const pkt = new Uint8Array(4 + buf.byteLength);
           new DataView(pkt.buffer).setUint32(0, job.meta.fid);
           pkt.set(new Uint8Array(buf), 4);
           fdc.send(pkt.buffer);
           if (Date.now() - last > 150) { job.ui.progress(off + buf.byteLength); last = Date.now(); }
         }
-        fdc.send(JSON.stringify({ t: 'file-end', fid: job.meta.fid }));
+        const receipt = this.peerReceipts && (job.meta.p === 'chat' || job.meta.p === 'sound');
+        const end = { t: 'file-end', fid: job.meta.fid };
+        if (receipt) {
+          if (fdc.bufferedAmount > fdc.bufferedAmountLowThreshold) await waitLow(fdc);
+          if (job.cancelled || !await this.waitForFileReply(job, 'receipt', 30000,
+            () => this.sendFileControl({ ...end, receipt: 1 }))) throw new Error('Нет подтверждения получения');
+        } else fdc.send(JSON.stringify(end));
         this.lastActive = Date.now();
         if (job.meta.p !== 'chat' && job.meta.p !== 'sound') job.ui.done?.();
         else if (job.ui !== NOUI) {
-          job.ui.done(URL.createObjectURL(job.file), job.file);
-          record(job.conv, { mid: fmid(job.meta.fid), ts: Date.now(), who: 'me', nick: S.nick, type: 'file', name: job.meta.name, ...(job.meta.st ? { st: 1 } : {}) });
+          job.ui.done(URL.createObjectURL(job.file), job.file, receipt);
+          if (!job.conv?.group) record(job.conv, { mid: fmid(job.meta.fid), ts: Date.now(), who: 'me', nick: S.nick, type: 'file', name: job.meta.name, ...(job.meta.st ? { st: 1 } : {}) });
         }
         L('file', { sent: job.meta.kind, size: job.meta.size, p: job.meta.p });
       } catch (e) {
+        if (job.mediaValid && job.meta.p === 'screenvid') this.sendFileControl({ t: 'svid-cancel', fid: job.meta.fid });
         job.ui.fail(e.message);
         L('file', { sendFailed: e.message });
       }
@@ -3448,18 +3741,49 @@ class FileChan {
       let m;
       try { m = JSON.parse(data); } catch { return; }
       if (!m || typeof m !== 'object' || Array.isArray(m)) return;
-      if (m.t === 'file-start') {
+      if (m.t === 'file-hello') {
+        this.peerOffers = true;
+        this.peerReceipts = m.receipts === 1;
+        this.sending?.hello?.(true);
+      } else if (m.t === 'file-received') {
+        const job = this.sending;
+        if (job && job.meta.fid === m.fid) job.receipt?.(m.size === job.meta.size);
+      } else if (m.t === 'file-response') {
+        if (this.sending && m.fid === this.sending.meta.fid && typeof m.accept === 'boolean') this.sending.approval?.(m.accept);
+      } else if (m.t === 'svid-cancel' && this.handlers.screenvid && Number.isInteger(m.fid)) {
+        cancelShareVideo(m.fid, this.handlers.peer);
+      } else if (m.t === 'file-cancel') {
+        if (this.offer?.meta.fid === m.fid) this.clearOffer();
+      } else if (m.t === 'file-start') {
+        if (this.handlers.allow && !this.handlers.allow()) return;
         if(!Number.isInteger(m.fid)||m.fid<0||m.fid>0xffffffff||!Number.isSafeInteger(m.size)||m.size<0)return;
         const p = ['chat', 'sound', 'avatar', 'screenimg', 'screenvid'].includes(m.p) ? m.p : 'chat';
         const meta = { fid: m.fid >>> 0, name: String(m.name || 'файл').slice(0, 200), size: Math.max(0, Number(m.size) || 0), mime: String(m.mime || 'application/octet-stream').slice(0, 100), p };
         // поверх моего показа: место, громкость (как у ПК); видео без разрешения или слишком большое — сразу отказ
         if (p === 'screenimg' || p === 'screenvid') { meta.pl = m.pl && typeof m.pl === 'object' ? m.pl : null; meta.vol = Number(m.vol) || 0; meta.snd = !!m.snd; }
-        if(p==='screenvid'&&ovlVideoCancelled(meta.fid))return;
-        if (p === 'screenvid' && (!SH || !myPerm().react || meta.size > SVID_IN_MAX)) { send({ t: 'svid-no', why: !SH ? 'busy' : !myPerm().react ? 'off' : 'big' }); return; }
+        if (p === 'screenimg' || p === 'screenvid') {
+          if (!this.handlers[p]) return;
+          const peer = this.handlers.peer;
+          meta.mediaShare = m.mediaShare;
+          meta.overlayEpoch = ovlEpoch;
+          if (!canReceiveMedia(peer, meta) || (p === 'screenvid' && meta.size > SVID_IN_MAX)) {
+            if (p === 'screenvid') videoReply(peer, { t: 'svid-no', fid: meta.fid, why: !myPerm().react ? 'off' : meta.size > SVID_IN_MAX ? 'big' : 'busy' });
+            return;
+          }
+        }
         if (p === 'chat' && m.st === 1 && /^image\/(gif|png|jpeg|webp)$/.test(meta.mime) && meta.size <= 3 * 1024 * 1024) meta.st = 1; // стикер
         if (meta.size > MAX_FILE) return;
         if ((p === 'avatar' && meta.size > 2 * 1024 * 1024) || (p === 'screenimg' && meta.size > 8 * 1024 * 1024)) return;
         meta.kind = fileKind(meta.mime);
+        if (FileChan.needsOffer(meta)) {
+          if (m.offer === 1) { this.receiveOffer(meta); return; }
+          if (this.offer?.accepted && JSON.stringify(this.offer.meta) === JSON.stringify(meta)) this.clearOffer();
+          else if (this.offer?.meta.fid === meta.fid) return;
+          else if (settings().confirmDownloads === true) {
+            toast('Файл отклонён. У отправителя нет подтверждения загрузки');
+            return;
+          }
+        } else if (m.offer === 1) return;
         const previous=this.incoming.get(meta.fid);
         if(previous){previous.ui.fail('передача заменена');this.incoming.delete(meta.fid);}
         const conv = this.getConv();
@@ -3476,7 +3800,10 @@ class FileChan {
         if(e.got!==e.meta.size){e.ui.fail('файл получен не полностью');return;}
         const safeMime = /svg|html|xml/i.test(e.meta.mime) ? 'application/octet-stream' : e.meta.mime;
         if (safeMime !== e.meta.mime) e.meta.kind = 'file';
-        const blob = new Blob(e.parts, { type: safeMime });
+        const blob = new Blob(e.blocks ? e.blocks.concat(e.parts) : e.parts, { type: safeMime });
+        if (m.receipt === 1 && (e.meta.p === 'chat' || e.meta.p === 'sound')) {
+          this.sendFileControl({ t: 'file-received', fid: m.fid, size: blob.size });
+        }
         L('file', { received: e.meta.kind, size: e.got, p: e.meta.p });
         if (e.meta.p !== 'chat' && e.meta.p !== 'sound') { e.ui.done(); this.handlers[e.meta.p]?.(blob, e.meta); return; }
         e.ui.done(URL.createObjectURL(blob), blob);
@@ -3491,12 +3818,29 @@ class FileChan {
     const e = this.incoming.get(fid);
     if (!e) return;
     e.parts.push(data.slice(4));
+    // Собираем части по 16 МиБ, чтобы не удерживать весь файл в ArrayBuffer.
+    if (e.got + data.byteLength - 4 - (e.packed || 0) >= 16 * 1024 * 1024) {
+      (e.blocks ||= []).push(new Blob(e.parts));
+      e.parts.length = 0;
+      e.packed = e.got + data.byteLength - 4;
+    }
     e.got += data.byteLength - 4;
     if (e.got > e.meta.size) { this.incoming.delete(fid); e.ui.fail('ошибка размера'); return; }
     if (Date.now() - e.last > 150) { e.ui.progress(e.got); e.last = Date.now(); }
   }
+  dropScreenMedia() {
+    for (const [fid, entry] of this.incoming) {
+      if (entry.meta.p !== 'screenimg' && entry.meta.p !== 'screenvid') continue;
+      this.incoming.delete(fid);
+      entry.ui.fail('Демонстрация завершена');
+    }
+  }
   fail(why) {
-    if (this.sending) this.sending.cancelled = true;
+    this.clearOffer();
+    if (this.sending) {
+      this.sending.cancelled = true;
+      for (const key of ['hello','approval','receipt']) this.sending[key]?.(false);
+    }
     for (const [, e] of this.incoming) e.ui.fail(why);
     this.incoming.clear();
     for (const j of this.outgoing.splice(0)) j.ui.fail(why);
@@ -3758,6 +4102,11 @@ async function spShare(id) {
 }
 
 function spOpen(open = $('soundpad').classList.contains('hidden')) {
+  if (open) {
+    const screen = $(G.active ? 'group' : 'call');
+    screen.insertBefore($('soundpad'), screen.querySelector('.controls'));
+    if (G.active && G.chatOpen) grpToggleChat(false);
+  }
   $('soundpad').classList.toggle('hidden', !open);
   if (open) {
     if (S.chatOpen) toggleChat(false); // вдвоём с чатом на экране телефона тесно
@@ -3864,7 +4213,7 @@ function refreshAvatars() {
 function onPeerAvatarHash(id, av, want) {
   if (!id) return;
   const cur = friendAvatar(id);
-  if (!av) { if (cur) { store.del('av.' + id); avCache.set(id, null); refreshAvatars(); } return; }
+  if (!av) { if (cur) { store.del('av.' + id);URL.revokeObjectURL(cur.url); avCache.set(id, null); refreshAvatars(); } return; }
   if (!cur || cur.hash !== av) want();
 }
 async function onAvatarFile(id, blob, meta) {
@@ -3872,26 +4221,35 @@ async function onAvatarFile(id, blob, meta) {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   const hash = await sha16(bytes);
   store.set('av.' + id, { hash, mime: meta.mime, b64: bytesToB64(bytes) });
+  const old=avCache.get(id);if(old?.url)URL.revokeObjectURL(old.url);
   avCache.set(id, { hash, url: URL.createObjectURL(blob) });
   refreshAvatars();
 }
 function myAvatarFile() {
   return myAvatar ? new File([b64ToBytes(myAvatar.b64)], 'avatar', { type: myAvatar.mime }) : null;
 }
+async function saveAvatarMotion(bytes,mime){
+  const hash=await sha16(bytes),next={hash,mime,b64:bytesToB64(bytes)};
+  store.set('av.me',next);
+  if(myAvatar?.url)URL.revokeObjectURL(myAvatar.url);
+  myAvatar=next;refreshAvatars();announceAvatar(hash);
+  if(window.accountLab?.engine.account)try{await window.accountLab.sync.mutate(async()=>{});}catch{toast('Аватарка сохранена здесь; синхронизация повторится после восстановления связи');}
+  return hash;
+}
 async function pickAvatar(file) {
   if (!file) return;
-  if (!/^image\/(png|jpeg|webp|gif|bmp)$/.test(file.type)) { toast('Нужна картинка: png, jpg, webp или gif'); return; }
   let bytes, mime;
   try {
-    if (file.type === 'image/gif') {
+    const kind=window.sniffImage?.(new Uint8Array(await file.slice(0,256*1024).arrayBuffer()));if(!kind){toast('Нужна картинка: png, jpg, webp или gif');return;}
+    if (kind.animated) {
       // как у ПК 1.17: большая гифка уменьшается сама (gif-shrink.js). Друзья принимают до 2 МБ, но своя хранится
       // в localStorage (~5 МБ на всё, там же история) — держим 1 МБ
       const AV_LIMIT = 1024 * 1024;
       if (file.size > 60 * 1024 * 1024) { toast('Гифка больше 60 МБ — выбери поменьше'); return; }
-      if (file.size <= AV_LIMIT) bytes = new Uint8Array(await file.arrayBuffer());
+      if (kind.mime==='image/gif'&&file.size <= AV_LIMIT) bytes = new Uint8Array(await file.arrayBuffer());
       else {
         toast('Гифка большая — уменьшаю…');
-        bytes = await window.shrinkGif?.(file, AV_LIMIT);
+        bytes = await window.shrinkGif?.(file, AV_LIMIT,kind.mime);
         if (!bytes) { toast('Не получилось уменьшить гифку — выбери поменьше'); return; }
         L('avatar', { gifShrunk: true, fromKB: Math.round(file.size / 1024), toKB: Math.round(bytes.length / 1024) });
       }
@@ -3902,18 +4260,12 @@ async function pickAvatar(file) {
       const side = Math.min(bmp.width, bmp.height);
       const c = document.createElement('canvas');
       c.width = 256; c.height = 256;
-      c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 256, 256);
+      try{c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 256, 256);}finally{bmp.close();}
       const blob = await new Promise((r) => c.toBlob(r, 'image/webp', 0.9));
-      bytes = new Uint8Array(await blob.arrayBuffer());
+      if(!blob)throw Error('Не удалось подготовить аватарку');bytes = new Uint8Array(await blob.arrayBuffer());
       mime = blob.type || 'image/webp';
     }
-    const hash = await sha16(bytes);
-    if (myAvatar?.url) URL.revokeObjectURL(myAvatar.url);
-    myAvatar = { hash, mime, b64: bytesToB64(bytes) };
-    store.set('av.me', { hash, mime, b64: myAvatar.b64 });
-    refreshAvatars();
-    if(window.accountLab?.engine.account)await window.accountLab.sync.mutate(async()=>{});
-    announceAvatar(hash);
+    await saveAvatarMotion(bytes,mime);
     L('avatar', { set: true });
     toast('Аватарка сохранена — друзья увидят её при следующей связи');
   } catch (e) { toast('Не получилось: ' + (e.message || e)); }
@@ -3928,12 +4280,96 @@ async function clearAvatar() {
 }
 function announceAvatar(hash) {
   if (S.connected) send({ t: 'av-hash', av: hash });
+  if(G.active)grpSendAll({t:'av-hash',av:hash});
   for (const l of links.values()) { try { if (l.dc.readyState === 'open') l.dc.send(JSON.stringify({ t: 'ident', av: hash })); } catch { /* */ } }
 }
 
 /* =========================================================
    Друзья: список, звонок в один клик, входящие
    ========================================================= */
+// Contact identity is separate from the authenticated endpoint used by WebRTC.
+function contactId(id){return window.accountLab?.contacts?.canonical(id)||id;}
+function contactIds(id){return window.accountLab?.contacts?.ids(id)||[id];}
+function contactFriends(){return window.accountLab?.contacts?.list()||friendsList;}
+function contactFriend(id){return contactFriends().find(f=>f.id===contactId(id));}
+function contactRoute(id){return window.accountLab?.contacts?.route(id)||id;}
+function contactSame(a,b){return !!a&&!!b&&contactId(a)===contactId(b);}
+async function sendToFriend(id,msg){
+ const contacts=window.accountLab?.contacts;
+ const raw=(target,body)=>typeof window.duo?.onFriendMsg==='function'?window.duo.friendsSend(target,body):alo.friendsSend({id:target,msg:body});
+ if(!contacts)return raw(id,msg);
+ const fc=S.friendCall;
+ if(msg.t==='call'&&fc?.dir==='out'&&fc.cid===msg.cid)return contacts.fork.offer(fc,msg.rejoin?[id]:contactIds(id),msg);
+ if(msg.t==='cancel'&&fc?.dir==='out'&&fc.cid===msg.cid){await contacts.fork.cancel(fc);return {ok:true};}
+ if(['dm','dm-op','dm-read'].includes(msg.t))return contacts.send(id,msg);
+ return raw(id,msg);
+}
+function sendFriendPacket({id,msg}){return sendToFriend(id,msg);}
+function contactCallMessage(id,msg){
+ const contacts=window.accountLab?.contacts,fc=S.friendCall;
+ if(!contacts)return false;
+ if(msg.t==='contact-call-pick-v1'){
+  if(validCallAttempt(msg.cid)&&contacts.fork.select(fc,id,msg))void contacts.rawSend(id,{t:'contact-call-grant-v1',cid:msg.cid}).catch(()=>{});
+  return true;
+ }
+ if(msg.t==='contact-call-grant-v1'){
+  if(fc?.dir==='in'&&fc.id===id&&fc.multi&&fc.picking&&fc.cid===msg.cid){fc.granted=true;fc.picking=false;clearTimeout(fc.timer);acceptCall();}
+  return true;
+ }
+ if(msg.t==='answer'&&fc?.targets&&(fc.targets.length>1||msg.cid!=null)){
+  if(!/^ALOA\./.test(String(msg.code||''))||!contacts.fork.select(fc,id,msg)||fc.answerReceived)return true;
+  fc.answerReceived=true;
+ }
+ if((msg.t==='busy'||msg.t==='decline')&&fc?.targets&&contacts.fork.reject(fc,id,msg))return true;
+ if(msg.t==='cancel'&&msg.taken===1&&fc?.dir==='in'&&fc.id===id&&fc.cid===msg.cid){rememberCallCancel(id,msg);endFriendCall('Ответили на другом устройстве');return true;}
+ return false;
+}
+function contactPickCall(fc){
+ const contacts=window.accountLab?.contacts;
+ if(!fc.multi||fc.granted||!contacts)return false;
+ if(fc.picking)return true;fc.picking=true;stopRing();
+ $('callSub').textContent='Подтверждаем ответ…';
+ clearTimeout(fc.timer);fc.timer=setTimeout(()=>{if(S.friendCall===fc)endFriendCall('Не удалось подтвердить ответ — позвоните снова');},15000);
+ void contacts.rawSend(fc.id,{t:'contact-call-pick-v1',cid:fc.cid}).catch(()=>{});
+ return true;
+}
+async function contactRemove(id){
+ const ids=contactIds(id);
+ for(const target of ids){const result=typeof window.duo?.onFriendMsg==='function'?await duo.friendsRemove(target):await alo.friendsRemove({id:target});if(result===false||result?.ok===false)throw Error('Не удалось удалить контакт');}
+}
+function contactUnread(id){return [...new Set(contactIds(id).map(v=>convs.get(v)).filter(Boolean))].reduce((n,c)=>n+(c.unread||0),0);}
+function appendContactDevices(name,friend){
+ if(!friend.devices||friend.devices.length<2)return;
+ const details=document.createElement('details'),summary=document.createElement('summary');
+ details.className='friend-devices';summary.textContent=friend.devices.length+' устройства';details.appendChild(summary);
+ for(const device of friend.devices){const row=document.createElement('small');row.className=device.online?'device-online':'device-offline';row.textContent=(device.kind==='phone'?'Телефон':'ПК')+' — '+(device.online?'в сети':'не в сети');details.appendChild(row);}
+ details.onclick=event=>event.stopPropagation();name.appendChild(details);
+}
+let contactRefresh=Promise.resolve();
+window.addEventListener('contact-devices-change',()=>{contactRefresh=contactRefresh.then(refreshContactConversations).catch(()=>{});});
+async function refreshContactConversations(){
+ const visible=typeof dmOpen!=='undefined'?dmOpen:null;
+ const buckets=new Map();
+ for(const c of new Set(convs.values())){const key=contactId(c.id),list=buckets.get(key)||[];list.push(c);buckets.set(key,list);}
+ for(const [id,list] of buckets){
+  const c=list.find(v=>v.id===id)||list[0],members=contactIds(id).join('|');
+  if(list.length===1&&c.contactMembers===members)continue;
+  if(c.loading)await c.loading;
+  c.id=id;c.contactMembers=members;c.unread=list.reduce((n,v)=>n+(v.unread||0),0);
+  const draft=typeof dmDrafts!=='undefined'?(dmDrafts.get(visible)||dmDrafts.get(c)||list.map(v=>dmDrafts.get(v)).find(Boolean)):null;
+  for(const old of list){if(S.callConv===old)S.callConv=c;if(visible===old)dmOpen=c;
+   if(typeof clearConvMedia==='function')clearConvMedia(old);else{pauseMediaIn(old.box,true);old.box.replaceChildren();old.msgs?.clear();}
+  }
+  for(const [key,value] of convs)if(list.includes(value))convs.delete(key);
+  convs.set(id,c);c.loaded=false;await loadHistory(c);
+  if(typeof composers!=='undefined')for(const cp of Object.values(composers))if(list.includes(cp.owner)&&cp.mode){cp.owner=c;cp.item=c.msgs?.get(cp.item?.e.mid);if(!cp.item||cp.item.e.deleted)setCompose(cp,null);}
+  if(draft&&typeof dmDrafts!=='undefined'){draft.item=c.msgs?.get(draft.item?.e.mid)||null;if(!draft.item||draft.item.e.deleted){draft.mode=null;draft.item=null;}dmDrafts.set(c,draft);}
+  if(typeof dmOpen!=='undefined'&&dmOpen===c)mountConv(c,$('dmMessages'));
+  else if(S.callConv===c&&S.inCall)mountConv(c,$('messages'));
+ }
+ renderFriends();updateDmHead();
+}
+
 let friendsList = [];
 let myIdent = null;
 const isFriend = (id) => friendsList.some((f) => f.id === id);
@@ -3965,11 +4401,12 @@ function netCfg() {
 }
 
 function renderFriends() {
+  if (!$('gPick').classList.contains('hidden')) grpPickUpdate();
   const box = $('friendsBox');
   box.classList.toggle('hidden', friendsList.length === 0);
   const list = $('friendsList');
   list.innerHTML = '';
-  const sorted = [...friendsList].filter(f=>!window.accountLab?.ownDeviceIds().includes(f.id)).sort((a, b) => (b.online - a.online) || a.nick.localeCompare(b.nick));
+  const sorted = contactFriends().filter(f=>!window.accountLab?.ownDeviceIds().includes(f.id)).sort((a, b) => (b.online - a.online) || a.nick.localeCompare(b.nick));
   for (const f of sorted) {
     const row = document.createElement('div');
     row.className = 'friend' + (f.online ? ' online' : '');
@@ -3986,8 +4423,9 @@ function renderFriends() {
     name.className = 'fname';
     name.textContent = f.nick;
     const st = document.createElement('small');
-    st.textContent = f.online ? (presenceNames[f.presence]||'В сети') + (f.act?.game ? ` · 🎮 ${f.act.game}` : '') : (f.lastSeen ? 'не в сети' : 'ещё не был в сети');
+    st.textContent = f.online ? (presenceNames[f.presence]||'В сети') + (f.act?.game ? ` · 🎮 ${f.act.game}` : '') : (f.checking ? 'проверяем связь…' : f.lastSeen ? 'не в сети' : 'ещё не был в сети');
     name.appendChild(st);
+    appendContactDevices(name,f);
     name.onclick = () => friendMenu(f);
     const chat = document.createElement('button');
     chat.className = 'btn fchat';
@@ -4006,8 +4444,8 @@ function renderFriends() {
 function friendMenu(f) {
   const nick = prompt(`Имя друга (пусто — удалить ${f.nick} из друзей):`, f.nick);
   if (nick == null) return;
-  if (!nick.trim()) { if (confirm(`Удалить ${f.nick} из друзей?`)) alo.friendsRemove({ id: f.id }).then(()=>{const conv=getConv(f.id);for(const e of histGet(f.id)){if(e.st==='queued'){const item=conv.msgs?.get(e.mid);if(item){item.el.querySelector('.tick')?.remove();markUndelivered(item.el);}recordStatus(conv,e.mid,'fail');}}}).catch(e=>toast(e.message||'Не удалось удалить контакт')); return; }
-  alo.friendsRename({ id: f.id, nick: nick.trim().slice(0, 24) });
+  if (!nick.trim()) { if (confirm(`Удалить ${f.nick} из друзей?`)) contactRemove(f.id).then(()=>{const conv=getConv(f.id);for(const e of histGet(f.id)){if(e.st==='queued'){const item=conv.msgs?.get(e.mid);if(item){item.el.querySelector('.tick')?.remove();markUndelivered(item.el);}recordStatus(conv,e.mid,'fail');}}}).catch(e=>toast(e.message||'Не удалось удалить контакт')); return; }
+  Promise.all(contactIds(f.id).map(id=>alo.friendsRename({ id, nick: nick.trim().slice(0, 24) }))).catch(e=>toast(e.message));
 }
 
 // Keep unfinished forms intact while an incoming call owns the screen.
@@ -4071,7 +4509,7 @@ function endFriendCall(text) {
 }
 async function callFriend(id, rejoin = false) {
   if (S.busy || S.pc || S.friendCall || S.inCall) return;
-  const f = friendsList.find((x) => x.id === id);
+  const f = contactFriend(id);
   if (!f) return;
   S.nick = $('nick').value.trim() || 'Без имени';
   if (S.rejoin?.id === id) { S.rejoin = null; showRejoin(); }
@@ -4079,7 +4517,7 @@ async function callFriend(id, rejoin = false) {
   const attempt = S.friendCall;
   attempt.setupTimer = setTimeout(() => {
     if (S.friendCall !== attempt || S.connected) return;
-    alo.friendsSend({ id: attempt.id, msg: callEnvelope(attempt, { t: 'cancel' }) });
+    sendFriendPacket({ id: attempt.id, msg: callEnvelope(attempt, { t: 'cancel' }) });
     endFriendCall('Не удалось установить звонок — попробуйте снова');
   }, 65000);
   L('friend-call', { out: true, friendOnline: f.online, addrKinds: f.addrKinds });
@@ -4091,14 +4529,14 @@ async function sendFriendInvite(code) {
   const fc = S.friendCall;
   if (!fc || fc.dir !== 'out') return; // встречный звонок уже принят — своё приглашение не шлём
   $('callSub').textContent = 'Отправляю вызов…';
-  const r = await alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'call', code, nick: S.nick, ...(fc.rejoin ? { rejoin: 1 } : {}) }) });
+  const r = await sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'call', code, nick: S.nick, ...(fc.rejoin ? { rejoin: 1 } : {}) }) });
   if (S.friendCall !== fc) return;
   if (!r.ok) { endFriendCall(`${fc.nick} не отвечает — у него закрыт alloconnect или до него не достучаться`); return; }
   $('callSub').textContent = 'Вызов доставлен — ждём ответа';
   startRing('out');
   fc.timer = setTimeout(() => {
     if (S.friendCall !== fc) return;
-    alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
+    sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
     endFriendCall(`${fc.nick} не ответил`);
   }, 40000);
 }
@@ -4137,8 +4575,10 @@ function callWasCancelled(id, msg) {
 }
 
 function onFriendMsg({ id, msg }) {
+  if (!msg || typeof msg !== 'object' || msg.t === 'contact-devices-v1') return;
+  if (contactCallMessage(id,msg)) return;
   if (!msg || typeof msg !== 'object') return;
-  const f = friendsList.find((x) => x.id === id);
+  const f = contactFriend(id);
   const nick = f?.nick || String(msg.nick || 'Друг').slice(0, 24);
   const fc = S.friendCall;
   L('friend-msg', { t: msg.t, from: id.slice(0, 8) });
@@ -4210,7 +4650,7 @@ function incomingCall(id, nick, msg, age) {
     if (!/^ALOI\./.test(String(msg.code || ''))) return;
     clearTimeout(fc.timer);
     stopRing();
-    S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), code: msg.code, accepted: true };
+    S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), multi: msg.multi === 1, code: msg.code, accepted: true };
     showCallModal('in', nick);
     $('callSub').textContent = 'Соединяемся…';
     $('btnCallAccept').classList.add('hidden');
@@ -4225,10 +4665,10 @@ function incomingCall(id, nick, msg, age) {
     acceptRejoin(id, nick, msg.code, msg);
     return;
   }
-  if (S.inCall || S.busy || S.pc || fc || G.active || G.invite) { alo.friendsSend({ id, msg: callEnvelope(msg, { t: 'busy' }) }); return; }
+  if (S.inCall || S.busy || S.pc || fc || G.active || G.invite) { sendFriendPacket({ id, msg: callEnvelope(msg, { t: 'busy' }) }); return; }
   if (!/^ALOI\./.test(String(msg.code || ''))) return;
   alo.clearPendingCall();
-  S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), code: msg.code };
+  S.friendCall = { id, nick, dir: 'in', cid: msg.cid, requireCid: validCallAttempt(msg.cid), multi: msg.multi === 1, code: msg.code };
   updateService();
   closeDm();
   showCallModal('in', nick);
@@ -4236,7 +4676,7 @@ function incomingCall(id, nick, msg, age) {
   const incoming = S.friendCall;
   incoming.timer = setTimeout(() => {
     if (S.friendCall === incoming && !incoming.accepted) {
-      alo.friendsSend({ id, msg: callEnvelope(incoming, { t: 'decline' }) });
+      sendFriendPacket({ id, msg: callEnvelope(incoming, { t: 'decline' }) });
       endFriendCall(`Пропущенный звонок от ${nick}`);
     }
   }, Math.max(5000, 40000 - age));
@@ -4245,6 +4685,7 @@ function incomingCall(id, nick, msg, age) {
 function acceptCall() {
   const fc = S.friendCall;
   if (!fc || fc.dir !== 'in' || fc.accepted) return;
+  if (contactPickCall(fc)) return;
   suspendCallOverlays();
   fc.accepted = true;
   clearTimeout(fc.timer);
@@ -4259,13 +4700,13 @@ function acceptCall() {
 function declineCall() {
   const fc = S.friendCall;
   if (!fc) return;
-  alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'decline' }) });
+  sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'decline' }) });
   endFriendCall();
 }
 function cancelCall() {
   const fc = S.friendCall;
   if (!fc) return;
-  alo.friendsSend({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
+  sendFriendPacket({ id: fc.id, msg: callEnvelope(fc, { t: 'cancel' }) });
   endFriendCall();
 }
 
@@ -4274,11 +4715,13 @@ function cancelCall() {
 // мы шлём вызов ch, он отвечает 'ident-proof' (HMAC ключом пары, привязан к DTLS-отпечаткам звонка).
 // Без доказательства звонок не привязывается к другу: ни истории, ни смены его адресов.
 async function sendIdent() {
+  const pc = S.pc;
   const info = await alo.friendsInfo();
-  if (!info?.id) return;
+  if (!info?.id || !pc || pc !== S.pc) return;
+  pc.restartSession ||= crypto.randomUUID();
   const ch = b64uBytes(crypto.getRandomValues(new Uint8Array(18)));
   S.identCh = ch;
-  send({ t: 'ident', id: info.id, addrs: info.addrs || [], av: myAvatar?.hash || '', ch });
+  send({ t: 'ident', restartSession: pc.restartSession, id: info.id, addrs: info.addrs || [], av: myAvatar?.hash || '', ch });
 }
 function b64uBytes(u8) { return btoa(String.fromCharCode(...u8)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 // DTLS-отпечатки обеих сторон этого соединения (одинаковая строка у обоих)
@@ -4291,7 +4734,7 @@ const ID_RE = /^[A-Za-z0-9_-]{43}$/;
 async function onPeerIdent(d) {
   if (!d || !ID_RE.test(String(d.id || ''))) return;
   if (S.peerIdent && S.peerIdent.id !== d.id) { L('friends', { identChanged: true }); return; } // ID посреди звонка не меняется
-  const claim = { id: d.id, addrs: Array.isArray(d.addrs) ? d.addrs : [], av: String(d.av || '').slice(0, 32) };
+  const claim = { id: d.id, restartSession: /^[a-f0-9-]{36}$/.test(d.restartSession || '') ? d.restartSession : null, addrs: Array.isArray(d.addrs) ? d.addrs : [], av: String(d.av || '').slice(0, 32) };
   if (S.signaledBy && S.signaledBy === d.id) { acceptPeerIdent(claim); return; }
   S.peerClaim = claim;
   // отвечаем на его вызов: доказываем, что мой ключ мой
@@ -4345,7 +4788,7 @@ function receiveFriendContact(d) {
   alo.friendsContact?.({ id: d.id, addrs: Array.isArray(d.addrs) ? d.addrs.slice(0, 8) : [] });
 }
 function acceptPeerIdent(d) {
-  S.peerIdent = { id: d.id, addrs: d.addrs };
+  S.peerIdent = { id: d.id, addrs: d.addrs, restartSession: d.restartSession };
   if (isFriend(d.id)) {
     alo.friendsContact?.({ id: d.id, addrs: d.addrs });
     startFriendContact();
@@ -4362,14 +4805,17 @@ function acceptPeerIdent(d) {
     $('btnAddFriend').classList.remove('hidden');
   }
 }
+const mobileFriendAdding=new Set();
 async function addPeerFriend() {
-  if (!S.peerIdent) return;
-  const r = await alo.friendsAdd({ id: S.peerIdent.id, nick: S.friendNick, addrs: S.peerIdent.addrs });
-  if (!r.ok) { toast('Не удалось добавить'); return; }
-  send({ t: 'friend-added' });
-  $('btnAddFriend').classList.add('hidden');
-  setTimeout(sendCallPath, 300);
-  toast(`${S.friendNick} в друзьях — в следующий раз звони прямо из списка`);
+  const peer=S.peerIdent,pc=S.pc,nick=S.friendNick;
+  if(!peer||!S.connected||S.dc?.readyState!=='open'||isFriend(peer.id)||mobileFriendAdding.has(peer.id))return false;
+  mobileFriendAdding.add(peer.id);$('btnAddFriend').disabled=true;
+  try{
+    const r=await alo.friendsAdd({id:peer.id,nick,addrs:peer.addrs});if(r===false||r?.ok!==true)throw Error('Не удалось добавить');
+    if(S.pc===pc&&S.peerIdent===peer&&S.connected){send({t:'friend-added'});$('btnAddFriend').classList.add('hidden');setTimeout(()=>{if(S.pc===pc&&S.peerIdent===peer)sendCallPath()},300);}
+    toast(`${nick} в друзьях — в следующий раз звони прямо из списка`);return true;
+  }catch(error){toast(error.message||'Не удалось добавить');return false;}
+  finally{mobileFriendAdding.delete(peer.id);$('btnAddFriend').disabled=false;}
 }
 
 /* =========================================================
@@ -4395,7 +4841,12 @@ function startReconnect(why, peerLed) {
     if (pc.connectionState !== 'connected') r.wentDown = true;
     const age = Date.now() - r.t0;
     if (age > (canSignal() ? RECONNECT_FOR : 25000)) { finishReconnect(false); return; }
-    if (canSignal() && age >= r.nextAt) { r.attempts++; r.nextAt = age + 10000; doIceRestart(); }
+    if (canSignal() && !r.busy && age >= r.nextAt) {
+      r.attempts++;
+      // Старый клиент не возвращает номер попытки. Даём закончиться обоим циклам доставки и сбору ICE.
+      r.nextAt = age + (S.peerIdent?.restartSession ? 10000 : 60000);
+      doIceRestart();
+    }
     r.timer = setTimeout(tick, 700);
   };
   tick();
@@ -4419,7 +4870,11 @@ function finishReconnect(ok) {
 async function doIceRestart() {
   const pc = S.pc;
   const id = S.peerIdent?.id;
-  if (!pc || !id) return;
+  const state = S.reconnecting;
+  if (!pc || !id || !state || state.busy) return;
+  const operation = {};
+  state.busy = operation;
+  state.pending = null;
   try {
     if (pc.signalingState === 'have-local-offer') await pc.setLocalDescription({ type: 'rollback' });
     if (pc.signalingState !== 'stable') return;
@@ -4427,19 +4882,34 @@ async function doIceRestart() {
     const g = gatherCandidates(pc, { stunCount: stunCountOf(pc) });
     await pc.setLocalDescription({ type: 'offer', sdp: opusStereo(offer.sdp) });
     await g;
-    if (S.pc !== pc) return;
+    if (S.pc !== pc || S.reconnecting !== state || pc.signalingState !== 'have-local-offer') return;
     const sdp = bitrateHints(opusStereo(minifySdp(pc.localDescription.sdp)));
-    const r = await alo.friendsSend({ id, msg: { t: 'rtc-restart', sdp } });
-    L('reconnect', { offerSent: !!r.ok, error: r.ok ? undefined : r.error });
+    const session = S.peerIdent?.restartSession;
+    pc.restartSeq = (pc.restartSeq || 0) + 1;
+    const attempt = session ? { session, seq: pc.restartSeq } : {};
+    state.pending = attempt;
+    state.busy = false;
+    const r = await sendFriendPacket({ id, msg: { t: 'rtc-restart', sdp, ...attempt } });
+    L('reconnect', { offerSent: r.ok, error: r.ok ? undefined : r.error });
   } catch (e) { L('reconnect', { offerFailed: e.message }); }
+  finally { if (state.busy === operation) state.busy = false; }
 }
+
 async function onRtcRestart(id, msg) {
   const pc = S.pc;
   if (!pc || !S.connected || S.peerIdent?.id !== id || !/^v=0/.test(String(msg.sdp || ''))) return;
   try {
+    const tagged = !!S.peerIdent.restartSession || msg.session != null;
+    if (tagged && (!pc.restartSession || msg.session !== pc.restartSession ||
+        !Number.isSafeInteger(msg.seq) || msg.seq <= (pc.remoteRestartSeq || 0))) return;
     if (!S.reconnecting) startReconnect('peer', true);
+    const state = S.reconnecting;
+    if (!state) return;
+    if (tagged) pc.remoteRestartSeq = msg.seq;
     if (pc.signalingState === 'have-local-offer') {
-      if (S.role === 'host') return; // оба начали одновременно: уступает тот, кто отвечал на приглашение
+      // оба начали одновременно: уступает тот, кто отвечал на приглашение
+      if (S.role === 'host') return;
+      state.pending = null;
       await pc.setLocalDescription({ type: 'rollback' });
     }
     await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
@@ -4447,20 +4917,27 @@ async function onRtcRestart(id, msg) {
     const g = gatherCandidates(pc, { stunCount: stunCountOf(pc) });
     await pc.setLocalDescription({ type: 'answer', sdp: opusStereo(ans.sdp) });
     await g;
-    if (S.pc !== pc) return;
-    if (S.reconnecting) S.reconnecting.applied = true;
-    const r = await alo.friendsSend({ id, msg: { t: 'rtc-restart-ans', sdp: bitrateHints(opusStereo(minifySdp(pc.localDescription.sdp))) } });
-    L('reconnect', { answerSent: !!r.ok });
+    if (S.pc !== pc || S.reconnecting !== state || (tagged && msg.seq !== pc.remoteRestartSeq)) return;
+    state.applied = true;
+    const r = await sendFriendPacket({ id, msg: { t: 'rtc-restart-ans', ...(tagged ? { session: msg.session, seq: msg.seq } : {}), sdp: bitrateHints(opusStereo(minifySdp(pc.localDescription.sdp))) } });
+    L('reconnect', { answerSent: r.ok });
   } catch (e) { L('reconnect', { answerFailed: e.message }); }
 }
+
 async function onRtcRestartAns(id, msg) {
   const pc = S.pc;
-  if (!pc || S.peerIdent?.id !== id || pc.signalingState !== 'have-local-offer') return;
+  const state = S.reconnecting;
+  const pending = state?.pending;
+  if (!pending || pc !== state.pc || S.peerIdent?.id !== id || pc.signalingState !== 'have-local-offer') return;
+  if (msg.session !== pending.session || msg.seq !== pending.seq) return;
+  state.pending = null;
+  state.busy = true;
   try {
     await pc.setRemoteDescription({ type: 'answer', sdp: String(msg.sdp || '') });
-    if (S.reconnecting) S.reconnecting.applied = true;
+    if (S.reconnecting === state) state.applied = true;
     L('reconnect', { answerApplied: true });
   } catch (e) { L('reconnect', { applyFailed: e.message }); }
+  finally { state.busy = false; }
 }
 
 /* =========================================================
@@ -4487,7 +4964,7 @@ function restoreDmDraft(conv) {
   $('dmInput').value = draft?.text || '';
 }
 function openDm(id) {
-  const f = friendsList.find((x) => x.id === id);
+  const f = contactFriend(id);
   if (!f) return;
   const conv = getConv(id, f.nick);
   const changed = dmOpen !== conv;
@@ -4506,7 +4983,7 @@ function openDm(id) {
 }
 function updateDmHead() {
   if (!dmOpen) return;
-  const f = friendsList.find((x) => x.id === dmOpen.id);
+  const f = contactFriend(dmOpen.id);
   $('dmSub').textContent = f?.online ? 'в сети' + (f.act?.game ? ` · 🎮 ${f.act.game}` : '')
     : window.accountLab?.canRouteDm?.(dmOpen.id) ? 'нет прямой связи — попробуем через привязанный ПК'
     : 'не в сети — сообщение дойдёт, когда друг будет доступен';
@@ -4535,13 +5012,13 @@ async function dmSendText() {
   m.classList.add('sending');
   record(conv, { mid, ts, who: 'me', nick: S.nick, type: 'text', text, re: re || undefined });
   const message = { t: 'dm', mid, text, ts, nick: S.nick, re: reOut(re) };
-  const r = await window.accountLab?.routeDm?.(conv.id, message) ?? await alo.friendsSend({ id: conv.id, msg: message });
+  const r = contactIds(conv.id).length>1 ? await sendFriendPacket({ id:conv.id,msg:message }) : await window.accountLab?.routeDm?.(conv.id, message) ?? await sendFriendPacket({ id: conv.id, msg: message });
   m.classList.remove('sending');
-  if (!r.ok) { markUndelivered(m); recordStatus(conv, mid, 'fail'); } else {const previous=foldOps(histGet(conv.id)).find(e=>e.mid===mid)?.st;const delivered=previous==='sent'||previous==='read';const state=previous==='read'?'read':r.queued&&!delivered?'queued':'sent';setTickEl(m,state);recordStatus(conv,mid,state);}
+  if (!r.ok) { markUndelivered(m); recordStatus(conv, mid, 'fail'); } else {const previous=contactHistory(conv.id).find(e=>e.mid===mid)?.st;const delivered=previous==='sent'||previous==='read';const state=previous==='read'?'read':r.queued&&!delivered?'queued':'sent';setTickEl(m,state);recordStatus(conv,mid,state);}
 }
 function applyLinkedDmSent(id, mid) {
   const conv = getConv(id);
-  if (foldOps(histGet(id)).some(e => e.mid === mid && e.st === 'read')) return;
+  if (contactHistory(id).some(e => e.mid === mid && e.st === 'read')) return;
   const element = conv.msgs?.get(mid)?.el;
   if (element) { element.classList.remove('sending'); setTickEl(element, 'sent'); }
   recordStatus(conv, mid, 'sent');
@@ -4563,6 +5040,7 @@ function onDmText(id, nick, msg) {
 // новое сообщение не на виду → счётчик, звук; окно свёрнуто — уведомление (текст его уже показал Android)
 function dmNotice(conv, text, notify = true) {
   const visible = (dmOpen === conv && $('dm').classList.contains('active')) || (S.inCall && S.callConv === conv && S.chatOpen);
+  if(myPresence==='dnd'){if(!visible){conv.unread++;renderFriends();}return;}
   if (!visible) { conv.unread++; renderFriends(); toast(`💬 ${conv.nick}: ${String(text).slice(0, 60)}`); }
   sound('msg');
   if (notify && document.hidden && myPresence!=='dnd') alo.notifyMsg({ nick: conv.nick, text: String(text).slice(0, 200) });
@@ -4599,7 +5077,7 @@ function makeLink(id, lid, role, cfg = rtcConfig()) {
     L('link', { state: pc.connectionState, role });
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') dropLink(id, l, 'связь прервалась');
   });
-  l.idle = setInterval(() => { if (!l.chan.sending && !l.chan.outgoing.length && !l.chan.incoming.size && Date.now() - (l.chan.lastActive || 0) > 180000) dropLink(id, l, 'закрыто'); }, 15000);
+  l.idle = setInterval(() => { if (!l.chan.sending && !l.chan.offer && !l.chan.outgoing.length && !l.chan.incoming.size && Date.now() - (l.chan.lastActive || 0) > 180000) dropLink(id, l, 'закрыто'); }, 15000);
   links.set(id, l);
   return l;
 }
@@ -4613,6 +5091,7 @@ function dropLink(id, l, why) {
 }
 
 async function getLink(id) {
+  id = contactRoute(id);
   const ex = links.get(id);
   if (ex) return ex;
   const lid = newMid();
@@ -4623,7 +5102,7 @@ async function getLink(id) {
     return l.pc;
   }, async (pc) => { await pc.setLocalDescription(await pc.createOffer()); }, (pc) => links.get(id)?.pc === pc);
   if (!res || !l || links.get(id) !== l) return links.get(id) || Promise.reject(new Error('связь прервалась'));
-  const r = await alo.friendsSend({ id, msg: { t: 'link-offer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
+  const r = await sendFriendPacket({ id, msg: { t: 'link-offer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
   if (!r.ok) { dropLink(id, l, 'друг не в сети'); throw new Error('друг не в сети'); }
   return l;
 }
@@ -4648,7 +5127,7 @@ async function onLinkOffer(id, msg) {
       await pc.setLocalDescription(await pc.createAnswer());
     }, (pc) => links.get(id)?.pc === pc, { answer: true });
     if (!res || links.get(id) !== l) return;
-    const r = await alo.friendsSend({ id, msg: { t: 'link-answer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
+    const r = await sendFriendPacket({ id, msg: { t: 'link-answer', lid: l.lid, sdp: minifySdp(l.pc.localDescription.sdp) } });
     if (!r.ok) dropLink(id, l, 'друг не ответил');
   } catch (e) { L('link', { answerFailed: e.message }); if (l) dropLink(id, l, 'ошибка'); }
 }
@@ -4662,8 +5141,8 @@ async function onLinkAnswer(id, msg) {
 async function dmSendFiles(list, extra = {}) {
   const conv = dmOpen;
   if (!conv || !list.length) return;
-  if (S.connected && S.fileChan && S.callConv?.id === conv.id) { S.fileChan.queue(list, 'chat', extra); return; } // уже в звонке с ним
-  const f = friendsList.find((x) => x.id === conv.id);
+  if (S.connected && S.fileChan && contactSame(S.callConv?.id,conv.id)) { S.fileChan.queue(list, 'chat', extra); return; } // уже в звонке с ним
+  const f = contactFriend(conv.id);
   if (!f?.online) { toast(`${conv.nick} не в сети — файл можно отправить, когда он в сети`); return; }
   toast('Соединяюсь с ' + conv.nick + '…');
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -4698,7 +5177,8 @@ async function openSettings() {
   $('optTurnUser').value = o.turnUser || '';
   $('optTurnPass').value = o.turnPass || '';
   $('optRelay').checked = !!o.relay;
-  $('optShareFps').value = String(o.shareFps);
+  $('optConfirmDownloads').checked = !!o.confirmDownloads;
+  $('optShareFps').value = o.shareHD && o.shareFps === 60 ? 'hd60' : String(o.shareFps);
   $('optShareAudio').checked = o.shareAudio !== false;
   $('optPtt').checked = !!o.ptt;
   $('optSpeakerStart').checked = !!o.speakerStart;
@@ -4745,10 +5225,10 @@ function closeSettings() {
     stunAlt: $('optStunAlt').checked, noStun: $('optNoStun').checked, stunCustom: $('optStunCustom').value,
     relayUrl: $('optRelayUrl').value.trim(),
     turnUrl: $('optTurnUrl').value.trim(), turnUser: $('optTurnUser').value, turnPass: $('optTurnPass').value, relay: $('optRelay').checked,
-    shareCodec: Number($('optShareFps').value)>30?'h264':'compatible', shareFps: Number($('optShareFps').value) || 30, shareAudio: $('optShareAudio').checked, ptt: $('optPtt').checked, updAuto: $('optUpdAuto').checked, speakerStart: $('optSpeakerStart').checked,
+    shareCodec: ['hd60','60'].includes($('optShareFps').value) ? 'h264' : 'compatible', shareHD: $('optShareFps').value === 'hd60', shareFps: Number($('optShareFps').value) || 60, shareAudio: $('optShareAudio').checked, ptt: $('optPtt').checked, updAuto: $('optUpdAuto').checked, speakerStart: $('optSpeakerStart').checked,
     ovlDraw: $('optOvlDraw').checked, ovlReact: $('optOvlReact').checked, svidInSound: $('optSvidSound').checked, svidInVol: Number($('optSvidVol').value),
     rnn: $('optRnn').checked, noise: $('optNoise').checked, echo: $('optEcho').checked, agc: $('optAgc').checked,
-    sounds: $('optSounds').checked, ringMute: $('optRingMute').checked, ringVol: Number($('optRingVol').value),
+    confirmDownloads: $('optConfirmDownloads').checked, sounds: $('optSounds').checked, ringMute: $('optRingMute').checked, ringVol: Number($('optRingVol').value),
     clip: $('optClip').checked, clipSeconds: Math.max(5, Math.min(120, Number($('optClipSec').value) || 30)), clipAudio: $('optClipAudio').checked,
   };
   store.set('settings', next);
@@ -4829,7 +5309,7 @@ function bind() {
     const push = () => alo.friendsNick({ nick: $('nick').value.trim() }).catch(() => {});
     $('nick').addEventListener('input', () => {
       const v = $('nick').value.trim();
-      store.set('nick', v);
+      try{store.set('nick',v);$('nickSaveState').textContent='Имя сохранено';}catch{$('nickSaveState').textContent='Не удалось сохранить имя';return;}
       if (!S.inCall) S.nick = v || S.nick;
       clearTimeout(t);
       t = setTimeout(push, 800);
@@ -4857,6 +5337,11 @@ function bind() {
   $('btnShareAnswer').onclick = () => alo.share({ text: $('answerOut').value, title: 'Ответ alloconnect' });
 
   // в режиме рации кнопка микрофона — «держи и говори»; долгое нажатие не открывает меню
+  for (const button of document.querySelectorAll('.retry-mic')) button.onclick = async () => {
+    button.disabled = true;
+    try { await restartMic(); } catch { toast('Проверьте доступ к микрофону в настройках Android'); }
+    finally { button.disabled = false; }
+  };
   $('btnMute').onclick = () => { if (!pttOn() || S.muted || S.deafened) setMuted(!S.muted); };
   $('btnMute').addEventListener('pointerdown', (e) => { if (pttOn() && !S.muted && !S.deafened) { e.preventDefault(); try { $('btnMute').setPointerCapture(e.pointerId); } catch { /* */ } setPttDown(true); } });
   for (const ev of ['pointerup', 'pointercancel']) $('btnMute').addEventListener(ev, () => { if (S.pttDown) setPttDown(false); });
@@ -4937,6 +5422,14 @@ function bind() {
   // аппаратная «Назад»
   alo.on('back', () => {
     if ($('camPicker').open) { CAM.chooseCancel?.(); return; }
+    // Back must never activate the primary action on an invitation.
+    const prompt = [...document.querySelectorAll('.download-request[open]')].at(-1)
+      || document.querySelector('.contact-dialog[open], #directInvitePrompt[open], #gVolume[open]');
+    if (prompt) {
+      if (prompt.dispatchEvent(new Event('cancel', { cancelable: true })) && prompt.open) prompt.close();
+      return;
+    }
+    if (placer) { cancelPlacement(); return; }
     if (watchTogether.back()) return;
     const dialog = topDialog();
     if (dialog?.id === 'msgActs') { hideMsgActs(); return; }
@@ -4944,6 +5437,7 @@ function bind() {
     if (closeButton) { $(closeButton).click(); return; }
     if (!$('clipModal').classList.contains('hidden')) { closeClipPreview(); return; }
     if(window.accountLab?.closePanel?.())return;
+    if(window.mobileAvatar?.close())return;
     if (window.talkingAvatar?.closeEditor()) return;
     if (!$('settings').classList.contains('hidden')) { closeSettings(); return; }
     if (!$('stickerPicker').classList.contains('hidden')) { $('stkClose').click(); return; }
@@ -4955,6 +5449,7 @@ function bind() {
     if (composer?.mode) { cancelCompose(composer); return; }
     if ($('remoteScreenWrap').classList.contains('fs')) { setFullscreen(false); return; }
     if ($('dm').classList.contains('active')) { closeDm(); return; }
+    if (G.active && !G.chatOpen && G.focus) { grpFocusTile(null); return; }
     if (G.active && G.chatOpen) { grpToggleChat(false); return; }
     if (G.active && CV.state === 'on') { ctlViewStop(true); toast('Управление отдано'); return; }
     if (S.inCall && S.chatOpen) { toggleChat(false); return; }
@@ -4979,7 +5474,7 @@ async function takePending() {
   const r = await alo.takePendingCall();
   if (r?.call?.id) {
     const { id, msg, age } = r.call;
-    const f = friendsList.find((x) => x.id === id);
+    const f = contactFriend(id);
     incomingCall(id, f?.nick || String(msg.nick || 'Друг').slice(0, 24), msg, Number(age) || 0);
   }
 }
@@ -5128,7 +5623,7 @@ let ovlOk = false; // разрешение «Поверх других прил�
 const SVID_IN_MAX = 60 * 1024 * 1024; // видео на экран телефона: через мост окна — меньше, чем у ПК (100 МБ)
 function myPerm() {
   const o = settings();
-  return { draw: ovlOk && o.ovlDraw !== false, react: ovlOk && !!o.ovlReact, ctl: false };
+  return { drawKeep: 1, draw: ovlOk && o.ovlDraw !== false, react: ovlOk && !!o.ovlReact, ctl: false };
 }
 function sendPerm() { if (S.connected) send({ t: 'perm', ...myPerm(), vid: myPerm().react ? 1 : 0, mediaLong: 1, mediaMax: SVID_IN_MAX, ops: 1 }); }
 async function refreshOvlOk() {
@@ -5142,11 +5637,40 @@ const ovlMsg = (m) => alo.overlayMsg({ json: JSON.stringify(m) });
 let ovlEpoch=0;
 const ovlCancelledVideos=new Map();
 function ovlVideoCancelled(fid){const at=ovlCancelledVideos.get(fid);if(at&&Date.now()-at<120000)return true;ovlCancelledVideos.delete(fid);return false;}
-function cancelShareVideo(fid){
-  ovlCancelledVideos.set(fid,Date.now());while(ovlCancelledVideos.size>128)ovlCancelledVideos.delete(ovlCancelledVideos.keys().next().value);
-  const pending=S.fileChan?.incoming.get(fid);
-  if(pending?.meta.p==='screenvid'){S.fileChan.incoming.delete(fid);pending.ui.fail('отменено отправителем');}
-  ovlMsg({t:'vid-stop',fid});
+let overlayVideoSource = null, overlayVideoSerial = 0;
+function videoKey(peer, fid) { return peer ? peer.id + ':' + fid : fid; }
+function videoReply(peer, msg) {
+  if (!peer) { if (S.connected) send(msg); }
+  else if (!peer.closed && G.peers.get(peer.id) === peer) grpSend(peer, msg);
+}
+function canReceiveMedia(peer, meta) {
+  if (!SH || meta.overlayEpoch !== ovlEpoch || !myPerm().react) return false;
+  if (peer && (!G.active || !peer.connected || peer.closed || G.peers.get(peer.id) !== peer ||
+      !G.share?.mediaShare || meta.mediaShare !== G.share.mediaShare)) return false;
+  if (!peer && (!S.connected || G.active)) return false;
+  return meta.p !== 'screenvid' || !ovlVideoCancelled(videoKey(peer, meta.fid));
+}
+function endOverlayVideo() {
+  const src = overlayVideoSource;
+  overlayVideoSource = null;
+  if (!src) return;
+  ovlMsg({ t: 'vid-stop', fid: src.serial });
+  videoReply(src.peer, { t: 'svid-stop', fid: src.fid });
+}
+function overlayVideoState(state) {
+  const src = overlayVideoSource;
+  if (!src || src.serial !== state.fid || !SH) return;
+  const t = state.playing ? 'svid-play' : state.reason === 'error' ? 'svid-no' : 'svid-stop';
+  videoReply(src.peer, { t, fid: src.fid, ...(t === 'svid-no' ? { why: 'fmt' } : {}) });
+  if (!state.playing) overlayVideoSource = null;
+}
+function cancelShareVideo(fid, peer) {
+  ovlCancelledVideos.set(videoKey(peer, fid), Date.now());
+  while (ovlCancelledVideos.size > 128) ovlCancelledVideos.delete(ovlCancelledVideos.keys().next().value);
+  const channel = peer ? peer.chan : S.fileChan;
+  const pending = channel?.incoming.get(fid);
+  if (pending?.meta.p === 'screenvid') { channel.incoming.delete(fid); pending.ui.fail('отменено отправителем'); }
+  if (overlayVideoSource?.peer === peer && overlayVideoSource?.fid === fid) endOverlayVideo();
 }
 async function ovlBytes(blob,active=()=>true) {
   const id=newMid(),epoch=ovlEpoch;
@@ -5164,11 +5688,19 @@ async function ovlBytes(blob,active=()=>true) {
   }catch(e){await ovlMsg({t:'bytes-drop',ref:id});throw e;}
 }
 async function ovlStart() {
-  if (!(await refreshOvlOk()) || !(myPerm().draw || myPerm().react)) return;
+  const epoch = ovlEpoch;
+  if (!(await refreshOvlOk()) || epoch !== ovlEpoch || !SH || !(myPerm().draw || myPerm().react)) return;
   const r = await alo.overlayShow();
   L('overlay', { show: !!r.ok });
 }
-function ovlStop() { ovlEpoch++; ovlCancelledVideos.clear(); alo.overlayHide(); }
+function ovlStop() {
+  endOverlayVideo();
+  ovlEpoch++;
+  ovlCancelledVideos.clear();
+  S.fileChan?.dropScreenMedia();
+  for (const p of G.peers.values()) p.chan?.dropScreenMedia();
+  alo.overlayHide();
+}
 let ovlReactIn = [];
 let ovlImgLast = 0, ovlVidLast = 0;
 function onOverlayData(d) {
@@ -5176,8 +5708,8 @@ function onOverlayData(d) {
   switch (d.t) {
     case 'draw':
       if (!ovlAllowed('draw') || !Array.isArray(d.pts)) return;
-      ovlMsg({ t: 'stroke', id: String(d.id).slice(0, 20), c: (/^#[0-9a-f]{6}$/i.test(d.c) ? d.c : '#ff3c50') + (d.hl ? '73' : ''),
-        w: Math.max(2, Math.min(14, Number(d.w) || 5)), pts: d.pts.slice(0, 300).map((p) => [clamp(p[0]), clamp(p[1])]), done: !!d.done });
+      ovlMsg({ t: 'stroke', keep: d.keep === 1, id: String(d.id).slice(0, 20), c: (/^#[0-9a-f]{6}$/i.test(d.c) ? d.c : '#ff3c50') + (d.hl ? '73' : ''),
+        w: Math.max(2, Math.min(14, Number(d.w) || 5)), pts: d.pts.slice(0, 300).map((p) => [clamp(p?.[0]), clamp(p?.[1])]), done: !!d.done });
       return;
     case 'ptr':
       if (ovlAllowed('draw')) ovlMsg({ t: 'ptr', x: clamp(d.x), y: clamp(d.y), nick: S.friendNick });
@@ -5200,27 +5732,38 @@ function onOverlayData(d) {
     default:
   }
 }
-async function onShareImage(blob, meta) {
-  if (!ovlAllowed('react') || !/^image\/(png|jpeg|gif|webp)$/.test(meta.mime)) return;
+async function onShareImage(blob, meta, peer) {
+  if (!canReceiveMedia(peer, meta) || !/^image\/(png|jpeg|gif|webp)$/.test(meta.mime)) return;
   if (Date.now() - ovlImgLast < 3000) return;
   ovlImgLast = Date.now();
-  const share=SH;let ref;try{ref=await ovlBytes(blob,()=>SH===share&&ovlAllowed('react'));}catch(e){L('screenimg',{cancelled:true});return;}
-  ovlMsg({ t: 'img', ref, mime: meta.mime, nick: S.friendNick, pl: meta.pl || null });
+  let ref;
+  try { ref = await ovlBytes(blob, () => canReceiveMedia(peer, meta)); }
+  catch { L('screenimg', { cancelled: true }); return; }
+  if (!canReceiveMedia(peer, meta)) { ovlMsg({ t: 'bytes-drop', ref }); return; }
+  ovlMsg({ t: 'img', ref, mime: meta.mime, nick: peer ? grpNick(peer.id) : S.friendNick, pl: meta.pl || null });
   L('screenimg', { shown: true });
 }
-async function onShareVideo(blob, meta) {
-  if (!SH) { send({ t: 'svid-no', why: 'busy' }); return; }
-  if(ovlVideoCancelled(meta.fid))return;
-  if (!myPerm().react) { send({ t: 'svid-no', why: 'off' }); return; }
-  if (!/^(video|audio)\//.test(meta.mime) || blob.size > SVID_IN_MAX) { send({ t: 'svid-no', why: blob.size > SVID_IN_MAX ? 'big' : 'fmt' }); return; }
-  if (Date.now() - ovlVidLast < 3000) return;
+async function onShareVideo(blob, meta, peer) {
+  if (!canReceiveMedia(peer, meta)) return;
+  if (!/^(video|audio)\//.test(meta.mime) || blob.size > SVID_IN_MAX) { videoReply(peer, { t: 'svid-no', fid: meta.fid, why: blob.size > SVID_IN_MAX ? 'big' : 'fmt' }); return; }
+  if (Date.now() - ovlVidLast < 3000) { videoReply(peer, { t:'svid-no', fid:meta.fid, why:'busy' }); return; }
   ovlVidLast = Date.now();
   const o = settings();
   const mine = o.svidInSound !== false ? Math.max(0, Math.min(100, Number(o.svidInVol ?? 80))) / 100 : 0;
   const vol = meta.snd && !S.deafened ? Math.round((Number(meta.vol) || 0) * mine * 100) / 100 : 0;
-  const share=SH;let ref;try{ref=await ovlBytes(blob,()=>SH===share&&myPerm().react&&!ovlVideoCancelled(meta.fid));}catch(e){if(SH===share&&!ovlVideoCancelled(meta.fid))send({t:'svid-no',why:'busy'});L('screenvid',{cancelled:true});return;}
-  ovlMsg({ t: 'vid', fid:meta.fid, ref, mime: meta.mime, nick: S.friendNick, pl: meta.pl || null, vol });
-  if(!alo.native)send({ t: 'svid-play',fid:meta.fid });
+  const serial = ++overlayVideoSerial;
+  const active = () => serial === overlayVideoSerial && canReceiveMedia(peer, meta);
+  let ref;
+  try { ref = await ovlBytes(blob, active); }
+  catch {
+    if (canReceiveMedia(peer, meta)) videoReply(peer, { t: 'svid-no', fid: meta.fid, why: 'busy' });
+    return;
+  }
+  if (!active()) { ovlMsg({ t: 'bytes-drop', ref }); return; }
+  endOverlayVideo();
+  overlayVideoSource = { peer, fid: meta.fid, serial };
+  ovlMsg({ t: 'vid', fid: serial, ref, mime: meta.mime, nick: peer ? grpNick(peer.id) : S.friendNick, pl: meta.pl || null, vol });
+  if (!alo.native) videoReply(peer, { t: 'svid-play', fid: meta.fid });
   L('screenvid', { received: true, mb: Math.round(blob.size / 1048576), vol });
 }
 function renderOvlState() {
@@ -5352,6 +5895,11 @@ let shareIn = null; // { files: File[], text }
 async function onShared(incoming) {
   const r = incoming?.files ? incoming : await alo.takeShared();
   if (!r || (!r.files?.length && !r.text)) { if (r?.tooBig) toast('Слишком большой файл — отправь через 📎 в чате'); return; }
+  if (r.files?.length === 1 && (/\.alo$/i.test(r.files[0].name) || r.files[0].type === 'application/vnd.alloconnect.invite')) {
+    await window.readAloInvite(r.files[0]);
+    return;
+  }
+  if (!r.files?.length && await window.openDirectCallInvite?.(r.text)) return;
   shareIn = r;
   if (r.tooBig) toast('Что-то больше 200 МБ — его отправь через 📎 в чате');
   L('share-in', { files: r.files.length, text: !!r.text });
@@ -5449,6 +5997,7 @@ function shareToFriend(id) {
 }
 
 function bindProfile() {
+  window.mobileAvatar?.init();
   alo.on('shared', () => onShared());
   $('btnRejoin').onclick = () => rejoinCall();
   $('rejoinClose').onclick = () => { S.rejoin = null; showRejoin(); };
@@ -5462,14 +6011,7 @@ function bindProfile() {
   $('myAvPick').onclick = () => $('myAvFile').click();
   $('myAvFile').onchange = (e) => { pickAvatar(e.target.files[0]); e.target.value = ''; };
   $('myAvClear').onclick = () => clearAvatar();
-  $('myAvTalk').onclick = () => window.talkingAvatar.edit(myAvatarUrl(), async (bytes, mime) => {
-    const hash = await sha16(bytes);
-    if (myAvatar?.url) URL.revokeObjectURL(myAvatar.url);
-    myAvatar = { hash, mime, b64: bytesToB64(bytes) };
-    store.set('av.me', { hash, mime, b64: myAvatar.b64 }); refreshAvatars();
-    if(window.accountLab?.engine.account)await window.accountLab.sync.mutate(async()=>{});
-    announceAvatar(hash); toast('Настройка говорящей аватарки сохранена');
-  });
+  $('myAvTalk').onclick = () => window.talkingAvatar.edit(myAvatarUrl(),async(bytes,mime)=>{await saveAvatarMotion(bytes,mime);toast('Настройка движений аватарки сохранена');});
   $('ringPick').onclick = () => $('ringFile').click();
   $('ringFile').onchange = (e) => { pickRing(e.target.files[0]); e.target.value = ''; };
   $('ringClear').onclick = () => { store.del('ring.file'); renderRingName(); };
@@ -5570,7 +6112,7 @@ async function entryCodeContinue(){
   bindUpdates();
   bindTransfers();
   bindYoutube();
-  alo.on('overlayVideoState', state=>{if(SH&&S.connected&&Number.isInteger(state.fid))send({t:state.playing?'svid-play':'svid-stop',fid:state.fid});});
+  alo.on('overlayVideoState', overlayVideoState);
   bindProfile();
   fcBind();
   grpBind();

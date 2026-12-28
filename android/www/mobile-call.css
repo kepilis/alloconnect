@@ -1,0 +1,128 @@
+/* Общие кнопки звонка. Нижний край окна уже учитывает системную навигацию. */
+:is(#call,#group).pilot-phone > .controls {
+  gap: 2px; padding: 8px 5px 10px; align-items: center; flex: none;
+}
+:is(#call,#group).pilot-phone > .controls > :is(.ctl,.pilot-tools) {
+  flex: 1 1 0; min-width: 0; margin: 0;
+}
+:is(#call,#group).pilot-phone > .controls > .ctl,
+:is(#call,#group).pilot-phone .pilot-tools > summary {
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  gap: 4px; background:none; border:none; font-size:11px; padding:0; color:var(--text);
+}
+:is(#call,#group).pilot-phone > .controls > .ctl b,
+:is(#call,#group).pilot-phone .pilot-tools > summary b {
+  width:clamp(40px,12vw,50px); height:44px; display:grid; place-items:center;
+  border-radius:15px; font-size:21px; background:var(--panel-2); color:var(--text);
+}
+:is(#call,#group) .controls svg, .g-volume svg {
+  height:22px; width:22px; stroke:currentColor; stroke-width:1.75; stroke-linecap:round;
+  stroke-linejoin:round; fill:none; pointer-events:none;
+}
+:is(#call,#group).pilot-phone > .controls > .ctl.off b { background:#eb526523; color:#f37684; }
+:is(#call,#group).pilot-phone > .controls > .ctl.hang b { color:#fff; background:#bb3041; }
+:is(#call,#group).pilot-phone > .controls > .ctl.on b,
+:is(#call,#group).pilot-phone > .controls > .pilot-tools[open] summary b { background:var(--accent); color:#fff; }
+:is(#call,#group) .pilot-tools .pilot-pop { width:min(270px,86vw); max-height:60dvh; overflow-y:auto; right:-20px; bottom:calc(100% + 10px); z-index:20; }
+#group .pilot-tools .pilot-pop { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }
+#group .pilot-tools:not([open]) .pilot-pop { display:none; }
+#gSoundpad,#gScreenVolRow { grid-column:1/-1; }
+#gScreenVolRow label { display:grid; width:100%; }
+#group .top { gap:8px; padding-inline:12px; }
+#group .top .who { flex:1; min-width:0; }
+#group .top .who > b,#gStatus span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; display:block; }
+#gInviteMore { min-height:40px; flex:none; padding:8px 10px; }
+#gStage { min-width:0; }
+#gGrid { --gap:7px; grid-template-columns:repeat(var(--gc,2),minmax(0,1fr)); grid-template-rows:repeat(var(--gr,1),minmax(0,1fr)); gap:var(--gap); padding:var(--gap); min-height:0; min-width:0; overflow:hidden; align-content:stretch; }
+#gGrid.odd:not(.focus) .gtile:last-child { grid-column:1/-1; }
+#gGrid .gtile { container-type:size; height:auto; aspect-ratio:auto; min-width:0;min-height:0; padding:0;justify-content:center; border-radius:15px; background:color-mix(in srgb,var(--tile-tint) 7%,var(--panel)); }
+#gGrid .gtile > .avatar { width:clamp(28px,min(40cqw,38cqh),104px);height:auto;aspect-ratio:1;font-size:clamp(15px,min(19cqw,17cqh),42px); background-color:color-mix(in srgb,var(--tile-tint) 30%,var(--panel)); }
+#gGrid .gtile .gname { z-index:2; left:5px;right:5px;top:auto;bottom:6px;transform:none; text-align:center; font-weight:600; pointer-events:none; font-size:12px; }
+#gGrid .gtile:not(.sharing,.cam) .gname { background:none; color:var(--text); padding:0 2px; }
+#gGrid .gtile:is(.sharing,.cam) .gname { right:auto; max-width:calc(100% - 10px); color:#fff; background:#10121dc7; padding:3px 7px; }
+#gGrid .gtile.ghost .gname { white-space:normal; }
+#gGrid.focus { grid-template-columns:repeat(var(--strip-count),minmax(0,1fr)); grid-template-rows:minmax(0,1fr) clamp(70px,13dvh,106px);gap:5px; }
+#gGrid.focus .gtile.focused { order:-1; grid-area:1/1/2/-1; }
+#gGrid.focus .gtile.focused .gcam { object-fit:contain; }
+#gGrid.focus.side-strip { grid-template-columns:minmax(0,1fr) clamp(96px,16vw,172px); grid-template-rows:repeat(var(--strip-count),minmax(0,1fr)); }
+#gGrid.focus.side-strip .gtile.focused { grid-area:1/1/-1/2; }
+#gGrid.focus .gtile:not(.focused) .gname { font-size:10px;bottom:4px;left:2px;right:2px; }
+#gGrid .gtile.cam.sharing video.gcam { width:min(28%,24cqh); }
+.g-volume,.g-zoom { position:absolute;top:5px;z-index:3; padding:4px 8px; min-width:36px;min-height:36px; border-radius:12px; background:#0b0c14ad;color:#fff; border:1px solid #ffffff26;display:grid;place-items:center; }
+.g-volume { right:5px; }
+.g-volume svg { width:18px;height:18px; }
+.g-zoom { left:5px; }
+.g-zoom[hidden] {display:none;}
+#gGrid.focus .gtile:not(.focused) .g-zoom { display:none; }
+#gGrid.focus .gtile:not(.focused) .g-volume { min-width:29px;min-height:29px;right:2px;top:2px;padding:2px;border-radius:9px; }
+@container (height < 106px) {
+  #gGrid .gtile > .avatar { margin-bottom:16px; }
+  #gGrid .gtile:not(.focused) .gname {font-size:10px;bottom:2px;}
+  #gGrid .gtile .g-volume { min-width:32px;min-height:32px; padding:3px; top:2px;right:2px; }
+}
+#gWaiting { position:absolute; left:10%;right:10%;bottom:16%;font-size:13px;text-align:center;color:var(--muted);pointer-events:none; }
+#gTools { display:flex;gap:6px;align-items:center;overflow-x:auto;max-height:106px;flex-shrink:0; }
+#gTools.folded > .row {display:none;}
+#gTools .row { flex-wrap:nowrap; }
+#gToolToggle { flex:none; }
+#gToolHint { display:none; }
+#gTools.folded { justify-content:center; padding:3px; }
+#gTools.folded #gToolToggle { min-height:34px; }
+#gInvites { display:flex;flex:none;gap:5px;max-width:100%;overflow:auto;padding:5px 10px; }
+#gInvites>div { display:flex;align-items:center;gap:7px;flex:none;background:var(--panel-2);padding:4px 8px;border-radius:10px;font-size:12px; }
+#gInvites b { max-width:98px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+#gInvites span {color:var(--muted);}
+#gInvites button { min-height:32px;padding:3px 7px; }
+#gPick .modal-box { display:flex;flex-direction:column;gap:10px;width:min(460px,94vw);max-height:92dvh;overflow:auto; }
+#gPick .modal-box > * { flex:none;margin:0; }
+#gPick .modal-box .gpick-list { flex:auto;overflow:auto;min-height:52px;max-height:42dvh; }
+#gPickSearch { width:100%;padding:10px 12px;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:12px;font:inherit; }
+#gPickList label { display:flex;align-items:center; gap:9px;min-height:44px;padding:6px 9px;border-radius:10px; }
+#gPickList input { width:19px;height:19px;flex:none; }
+#gPickList span { overflow:hidden;white-space:nowrap;text-overflow:ellipsis; }
+#gPickList small { flex:none; margin-left:auto; color:var(--muted); }
+#gPickList .online small {color:var(--ok);}
+#gPickList label:has(:checked) {background:color-mix(in srgb,var(--accent) 18%,transparent);}
+.gpick-list p:empty {display:none;}
+.group-chat-head,.mic-issue { display:flex;align-items:center;gap:8px; padding:5px 12px; }
+.group-chat-head b {flex:1;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;}
+.mic-issue { justify-content:space-between;font-size:13px;background:#ffb74d24; }
+.incoming-file { border:1px solid var(--line);border-radius:20px; background:var(--panel);color:var(--text);width:min(360px,92vw); margin:auto;padding:18px;overflow-wrap:anywhere; }
+.incoming-file::backdrop {background:#080812aa;}
+.incoming-file .row {display:flex;gap:8px;}
+.incoming-file .row .btn { flex:1; }
+#gVolume .group-chat-head {padding:0;}
+#gVolume label {display:block;margin-top:12px;}
+#gVolume output {float:right;color:var(--muted);}
+#gVolume input {display:block;width:100%;height:34px; accent-color:var(--accent);}
+@media (max-height:480px) {
+  :is(#call,#group).pilot-phone > .controls {padding:4px;}
+  :is(#call,#group).pilot-phone > .controls > .ctl b,
+  :is(#call,#group).pilot-phone .pilot-tools > summary b { height:38px; }
+  :is(#call,#group).pilot-phone > .controls > .ctl > span,
+  :is(#call,#group).pilot-phone .pilot-tools > summary span {display:none;}
+  #group .top {padding-block:3px;}
+  #gGrid {--gap:4px;}
+  #gTools.folded {position:absolute;bottom:54px;left:50%;transform:translateX(-50%);background:transparent;border:none;z-index:2;}
+  #gGrid.focus.side-strip .gtile:not(.focused) .gname {text-align:left;top:50%;transform:translateY(-50%);padding-left:4px;right:34px;bottom:auto;}
+  #gGrid.focus.side-strip .gtile:not(.focused) .avatar {display:none;}
+}
+
+.phone-contacts {display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0;}
+.phone-contacts .btn {padding:10px;overflow-wrap:anywhere;white-space:normal;}
+.phone-contacts>details,#permanentContacts,#findMePending {grid-column:1/-1;}
+#permanentContacts,#findMePending {display:flex;flex-direction:column;gap:6px;}
+#permanentContacts:empty,#findMePending:empty {display:none;}
+.phone-contacts summary {color:var(--muted);padding:8px;font-size:13px;}
+.contact-dialog .btn {width:100%;margin-top:8px;}
+.contact-dialog [hidden] {display:none;}
+#group .status small {white-space:nowrap;margin-left:4px;}
+
+#gTools .row > button {flex:none; min-width:36px;min-height:36px;white-space:nowrap;}
+#gDrawMenu .color {border-radius:50%;border:2px solid var(--line);}
+#gDrawMenu .color.on {border-color:#fff;}
+#gDrawMenu .tsize {display:block;width:18px;border-radius:4px;background:currentColor;}
+.draw-keep {white-space:nowrap; min-width:max-content;}
+
+#gGrid .gtile .placer { z-index:12; cursor:default; }
+#gGrid .gtile :is(.placer,.screenimg-echo) video { display:block; object-fit:contain; }

@@ -171,3 +171,27 @@
  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')lab.sync.tick()});
  let nameTimer=null;document.addEventListener('input',event=>{if(event.target.id==='nick'&&engine.account){clearTimeout(nameTimer);nameTimer=setTimeout(()=>lab.sync.tick(),400)}});
 })();
+// contact-devices bootstrap
+'use strict';
+(()=>{
+ if(typeof ContactDevices==='undefined')return;
+ const lab=window.accountLab,desktop=lab.platform==='desktop',prefix=desktop?'duo.':'aloc.';
+ const rawSend=(id,msg)=>desktop?duo.friendsSend(id,msg):alo.friendsSend({id,msg});
+ const contacts=lab.contacts=new ContactDevices.Manager({
+  read:()=>{try{return JSON.parse(localStorage.getItem(prefix+'contactDevices.v1'))}catch{return null}},
+  write:value=>localStorage.setItem(prefix+'contactDevices.v1',JSON.stringify(value)),
+  ready:()=>!lab.restoring&&lab.engine.initialized&&(!lab.engine.s||lab.engine.s.phase==='done'),
+  account:()=>lab.engine.account,
+  ownIds:()=>[...new Set([...(lab.ownDeviceIds()||[]),...(typeof myIdent!=='undefined'&&myIdent?.id?[myIdent.id]:[])])],
+  self:()=>typeof myIdent!=='undefined'?myIdent?.id:lab.sync.self,
+  friends:()=>typeof friendsList==='undefined'?[]:friendsList,
+  send:rawSend,now:()=>Date.now(),random:lab.api.random,
+  deliver:async(id,msg)=>!desktop&&msg.t==='dm'&&contacts.ids(id).length>1 ? await lab.routeDm?.(id,msg) ?? await rawSend(id,msg) : rawSend(id,msg),
+  changed:()=>window.dispatchEvent(new Event('contact-devices-change'))
+ });
+ contacts.rawSend=rawSend;contacts.fork=new ContactDevices.Fork(rawSend);
+ const receive=e=>{if(e.msg?.t==='contact-devices-v1')void lab.ready.then(()=>contacts.receive(e.id,e.msg)).catch(()=>{});};
+ if(desktop)duo.onFriendMsg(receive);else alo.on('friendMsg',receive);
+ setInterval(()=>{void contacts.tick().catch(()=>{})},5000);
+ document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')void contacts.tick().catch(()=>{})});
+})();
